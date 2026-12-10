@@ -1,0 +1,65 @@
+plugins {
+    id 'java'
+}
+
+group = 'crosis47.minecraft'
+version = '0.1.0'
+
+repositories {
+    mavenCentral()
+    maven { url = uri('https://repo.papermc.io/repository/maven-public/') }
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+}
+
+dependencies {
+    compileOnly 'io.papermc.paper:paper-api:26.3.build.271-stable'
+    testImplementation 'io.papermc.paper:paper-api:26.3.build.271-stable'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.14.1'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.14.1'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+processResources {
+    inputs.property('version', project.version)
+    filesMatching('plugin.yml') { expand(version: project.version) }
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+test { useJUnitPlatform() }
+
+test {
+    exclude '**/PaperIntegration.class'
+}
+
+tasks.register('paperTest', Test) {
+    description = 'Run isolated Paper integration scenarios with two headless Java players.'
+    group = 'verification'
+    dependsOn jar
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    useJUnitPlatform()
+    include '**/PaperIntegration.class'
+    def temp = layout.buildDirectory.dir('paper-test-tmp')
+    systemProperty 'java.io.tmpdir', temp.get().asFile.absolutePath
+    doFirst { temp.get().asFile.mkdirs() }
+    systemProperty 'sleepsync.test.pluginJar', tasks.jar.archiveFile.get().asFile.absolutePath
+    ['acceptEula', 'paperJar', 'clientJar'].each { name ->
+        def key = "sleepsync.test.${name}"
+        systemProperty key, providers.gradleProperty(key).getOrElse('')
+    }
+    outputs.upToDateWhen { false }
+}
+
+

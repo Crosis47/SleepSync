@@ -1,0 +1,85 @@
+# SleepSync
+
+**Shared rest. Seamless sunrises.**
+
+SleepSync manages multiplayer sleep on Paper. A world can require a fixed number of sleepers, a fraction of its eligible players, or everyone eligible. By default, one sleeper starts a three-second warmup and a five-second clock transition. After three qualifying single-sleeper skips, the following night requires everyone eligible to sleep.
+
+## Installation
+
+1. Run Paper 26.3 build 271 or later with Java 25 or later.
+2. Copy the SleepSync JAR to `plugins/` and restart the server.
+3. Edit `plugins/SleepSync/config.yml`. Use `/sleepsync reload` to apply a validated configuration. Successful reloads cancel running sessions before applying the new settings. An invalid file leaves the running configuration in place.
+
+SleepSync works with ordinary Java bed interactions and Bedrock clients connected through Geyser. It has no required plugins. Multiverse worlds can be targeted by their loaded names or namespaced keys. LuckPerms can grant or revoke SleepSync's Bukkit permissions normally.
+
+## Clock and world settings
+
+`TIME_WARP` uses Paper's native world clock rate. The sky and other time-of-day mechanics progress faster while redstone, mobs, furnaces and the rest of the server simulation retain their usual tick rate. Easing, pace, and maximum clock rate are configurable. The warp follows actual server ticks and may take longer at low TPS or when the configured rate cap requires it. `INSTANT` makes one forward jump to the selected morning. Neither mode changes the server tick rate. Paper's server tick sprint API has server-wide scope and no owner-specific handle for safe cleanup, so SleepSync does not offer `TICK_SPRINT`.
+
+Paper defaults to independent clocks. When `time.affects-all-worlds` in `config/paper-global.yml` is true, worlds that use the same clock share ownership and Night Protection. On shared clocks SleepSync applies every enabled protection policy, the lowest skip limit, and the largest protected-night count. Restart the server after changing Paper's setting. All loaded worlds using a shared clock must be enabled and supported before SleepSync will move that clock. Only the initiating world's players receive shared rest and weather benefits. Daytime thunder sleep can clear weather without advancing the clock.
+
+Set defaults under `defaults` and override individual settings under `worlds`, for example:
+
+```yaml
+worlds:
+  survival:
+    sleep:
+      requirement:
+        mode: PERCENTAGE
+        percentage: 50
+    time-warp:
+      duration-seconds: 6.5
+  creative_plots:
+    enabled: false
+```
+
+SleepSync manages normal worlds using the default Overworld clock and its 24,000-tick day. Custom timelines that change the day length are unsupported. A warp leaves paused clocks and disabled daylight progression alone. The two respect settings can relax those conditions for `INSTANT`. SleepSync never unpauses a clock or changes the daylight or insomnia gamerules. The default maximum rate is 250 clock ticks per game tick. Paper's rate setter accepts positive finite floats. SleepSync caps its configurable maximum at 24,000 to avoid requesting more than a day per tick.
+
+AFK exclusions use Paper's native idle duration. Sleeping players remain active for this check. Eligibility changes from ordinary player events are applied on the next server tick. Idle and permission changes, for which there is no general Bukkit event, are checked once a second while players are in bed. Empty worlds and awake players need no high-frequency task.
+
+Shared clock rates and the settings used to recover them are persisted separately by Paper and SleepSync. On startup SleepSync restores a previous rate only when the saved value and absolute clock time match the journal for that clock. If another tool wrote the exact same numeric rate in that interval, Paper provides no ownership information to distinguish the writes. SleepSync leaves an externally changed rate in place when it detects a different value during a live session.
+
+## Shared rest and Night Protection
+
+- Shared rest resets the vanilla insomnia statistic after a completed sleep. The reset audience defaults to everyone currently in the initiating world, including players excluded from the quorum. You can restrict it to eligible players, sleepers, or nobody.
+- Players can opt out of shared resets to keep attracting phantoms. Personal sleep still has its usual vanilla effect. SleepSync does not remove phantoms, change spawning rules, or reset insomnia on a naturally completed protected night.
+- A sleeper must stay in bed for `sleep.participation-seconds` to count toward Night Protection. A protected night can require everyone, an elevated percentage or headcount, or a full natural night. Single eligible players can sleep normally when the solo exemption is on, and pending protection carries over until multiplayer resumes.
+- An external clock jump cannot complete Night Protection. SleepSync needs to observe the clock naturally entering and passing the night. An interrupted warp does not complete protection or grant shared rest.
+- `state.properties` stores Night Protection, UUID-based insomnia preferences and unfinished clock recovery. Back it up with the plugin folder. Deleting it resets all three.
+
+MiniMessage templates are under `messages`. Chat and titles carry announcements, and action bars and boss bars carry progress. Template fields include `<world>`, `<player>`, `<sleepers>`, `<required>`, `<eligible>`, `<remaining>`, `<progress>`, `<rate>`, `<consecutive>`, `<limit>`, `<policy>` and `<protected_nights>`. Insomnia templates support `<preference>` and `<effective>`. An empty template silences that message.
+
+## Commands
+
+| Command | Permission |
+| --- | --- |
+| `/sleepsync help` | Everyone |
+| `/sleepsync status [world]` | `sleepsync.status` |
+| `/sleepsync insomnia [on|off|default]` | `sleepsync.insomnia.preference` |
+| `/sleepsync protection status [world]` | `sleepsync.protection.status` |
+| `/sleepsync protection reset|activate|deactivate [world]` | `sleepsync.protection.manage` |
+| `/sleepsync cancel [world]` | `sleepsync.cancel` |
+| `/sleepsync reload` | `sleepsync.reload` |
+
+The status and insomnia permissions are enabled for ordinary players. Console commands with a world argument require a loaded world name. You can grant `sleepsync.admin` for all administrative commands. Grant `sleepsync.sleep.exempt` to exclude a player from the quorum when permission exclusions are enabled. Use `sleepsync.notify` and its `.chat`, `.actionbar`, `.bossbar` and `.title` children to control notifications.
+
+## Build and verify
+
+Run `sh gradlew clean build` with JDK 25 installed. On Windows use `gradlew.bat`. The plugin JAR is in `build/libs/`.
+
+Paper integration tests use two offline headless Java clients on loopback. Supply the [Paper 26.3 server JAR](https://papermc.io/downloads/paper) and a [Geyser-Spigot JAR](https://geysermc.org/download) whose bundled MCProtocolLib targets Java 26.3. Geyser supplies the test client library and is not installed on the test server. After reading and accepting the [Minecraft EULA](https://aka.ms/MinecraftEULA), run:
+
+```text
+sh gradlew paperTest -Psleepsync.test.acceptEula=true -Psleepsync.test.paperJar=/path/paper.jar -Psleepsync.test.clientJar=/path/Geyser-Spigot.jar
+```
+
+The Paper harness covers actual bed entry, plugin vetoes, cancellation during warmup and warp, external rates, pause, shared-rest preferences, Night Protection, weather, reload, shared clocks and crash recovery. Failed runs retain logs under `build/paper-test-tmp/`.
+
+### Java and Bedrock checks
+
+1. Connect a Java player and a Bedrock player through Geyser. Set the Overworld to nighttime. Enter a bed with one player and watch the sky from the other. Check that the warmup and warp render clearly, morning arrives smoothly and the configured original rate returns. Repeat with each client as the sleeper.
+2. Give both players a nonzero `TIME_SINCE_REST` on a test server using an API probe. Set the awake player to `insomnia on` and confirm a reset. Repeat with `insomnia off` and confirm their statistic keeps increasing. Have the opted-out player sleep personally and check the vanilla reset and respawn location.
+3. On a server with hostile spawning enabled, keep two eligible players present through three single-sleeper skips. On the fourth night, verify that one sleeper cannot skip it. Let it pass naturally, or have both players sleep to complete it. Check natural phantom spawning after an opted-out player has remained awake for the vanilla threshold in suitable conditions.
+4. Start a warp, then wake, disconnect, or leave the world with enough sleepers to break the quorum. Verify the clock continues forward at its original rate and the awake observer retains their insomnia.
+
+

@@ -1,0 +1,45 @@
+name: SleepSync
+version: '${version}'
+main: crosis47.minecraft.sleepsync.SleepSync
+api-version: '26.3'
+description: Shared rest. Seamless sunrises.
+commands:
+  sleepsync:
+    description: Manage sleep, Night Protection and personal insomnia preferences.
+    usage: /sleepsync help
+permissions:
+  sleepsync.admin:
+    default: op
+    children:
+      sleepsync.reload: true
+      sleepsync.cancel: true
+      sleepsync.protection.manage: true
+  sleepsync.status:
+    default: true
+  sleepsync.protection.status:
+    default: true
+  sleepsync.reload:
+    default: op
+  sleepsync.cancel:
+    default: op
+  sleepsync.protection.manage:
+    default: op
+  sleepsync.sleep.exempt:
+    default: false
+  sleepsync.insomnia.preference:
+    default: true
+  sleepsync.notify:
+    default: true
+    children:
+      sleepsync.notify.chat: true
+      sleepsync.notify.actionbar: true
+      sleepsync.notify.bossbar: true
+      sleepsync.notify.title: true
+  sleepsync.notify.chat:
+    default: true
+  sleepsync.notify.actionbar:
+    default: true
+  sleepsync.notify.bossbar:
+    default: true
+  sleepsync.notify.title:
+    default: true

@@ -1,0 +1,94 @@
+config-version: 1
+
+defaults:
+  enabled: true
+  sleep:
+    requirement:
+      mode: COUNT
+      players: 1
+      percentage: 50
+    warmup-seconds: 3
+    # Minimum uninterrupted time in bed to count toward Night Protection.
+    participation-seconds: 1
+    morning-time: 0
+    cancel-when-requirements-not-met: true
+  exclusions:
+    afk: true
+    creative: true
+    spectator: true
+    permission: true
+  time-warp:
+    mode: TIME_WARP
+    duration-seconds: 5.0
+    maximum-clock-rate: 250.0
+    # Optional final forward adjustment, in clock ticks. Zero uses the native clock only.
+    final-correction-ticks: 0
+    easing:
+      enabled: true
+      curve: SMOOTHSTEP
+      acceleration-percent: 20
+      deceleration-percent: 20
+      update-interval-ticks: 4
+    dynamic:
+      enabled: false
+      minimum-duration-seconds: 2.0
+      maximum-duration-seconds: 8.0
+      adjust-during-warp: true
+    respect-paused-clocks: true
+    respect-disabled-daylight-cycle: true
+  phantoms:
+    reset-insomnia: true
+    reset-audience: ALL_WORLD_PLAYERS
+    player-preferences:
+      enabled: true
+      default: ENABLED
+      allow-opt-out: true
+      allow-opt-in: true
+  night-protection:
+    enabled: true
+    max-consecutive-single-sleeper-skips: 3
+    protected-nights: 1
+    policy: ALL_PLAYERS
+    required-percentage: 75
+    required-players: 3
+    exempt-solo-players: true
+    reset-counter-on:
+      natural-night: true
+      multi-player-skip: true
+    persist-state: true
+  weather:
+    clear-rain: true
+    clear-thunder: true
+    daytime-thunderstorm-mode: CLEAR_WEATHER
+  notifications:
+    chat: true
+    action-bar: true
+    boss-bar: false
+    titles: false
+
+afk:
+  # AUTO and PAPER use Paper's native idle duration. OFF disables AFK detection.
+  provider: AUTO
+  inactivity-seconds: 300
+
+# Keys can be loaded world names or namespaced world keys. Missing values inherit.
+worlds: {}
+debug: false
+
+# MiniMessage templates. Use an empty string to silence an event.
+messages:
+  participation: '<gray>Sleeping in <world>: <sleepers>/<required> (<eligible> eligible).</gray>'
+  warmup: '<yellow>Morning in <remaining> s <gray>(<sleepers>/<required> sleeping)</gray></yellow>'
+  warp: '<gold>Advancing to morning <progress>% <gray>(<rate>x, <remaining> s)</gray></gold>'
+  cancelled: '<gray>Sleep cancelled in <world> <dark_gray>(<reason>)</dark_gray>.</gray>'
+  complete: '<gold>Good morning, <world>!</gold>'
+  weather: '<aqua>The storm in <world> has cleared.</aqua>'
+  consecutive: '<gray>Single-sleeper skips in <world>: <consecutive>/<limit>.</gray>'
+  upcoming: '<yellow>Night Protection starts the following night in <world> (<policy>).</yellow>'
+  protected: '<yellow>Night Protection is active in <world> (<policy>, <protected_nights> remaining).</yellow>'
+  protected-requirement: '<yellow>Night Protection requires <required> sleepers in <world>.</yellow>'
+  natural-required: '<yellow>The night in <world> must pass naturally.</yellow>'
+  protection-complete: '<green>Night Protection has ended in <world>.</green>'
+  insomnia-status: '<gray>Insomnia preference: <preference>. Shared reset: <effective>.</gray>'
+  insomnia-changed: '<green>Insomnia preference set to <preference>. Shared reset: <effective>.</green>'
+  insomnia-forbidden: '<red>This world does not allow that insomnia preference.</red>'
