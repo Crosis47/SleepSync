@@ -129,8 +129,15 @@ final class SleepEngine implements Listener {
     }
 
     private record Population(int eligible, int present, int sleeping, Set<UUID> rested) {}
-    private record TimeChange(ClockTimeSkipEvent event, long before, Instant saveBefore) {}
-    private record WeatherOutcome(boolean rainRemaining, boolean thunderRemaining) {
+    private record TimeChange(ClockTimeSkipEvent event, long before, Instant saveBefore, NightState.SavedClock savedClock) {}
+    private record WeatherOutcome(boolean rainRequested, boolean thunderRequested,
+                                  boolean rainRemaining, boolean thunderRemaining) {
+        String successMessage() {
+            if (rainRequested && !thunderRequested) return "weather-rain";
+            if (thunderRequested && !rainRequested) return "weather-thunder";
+            return "weather";
+        }
+
         String declinedReason() {
             if (rainRemaining && thunderRemaining) return "weather clearing was declined, rain and thunder remain";
             if (rainRemaining) return "weather clearing was declined, rain remains";
@@ -256,8 +263,8 @@ final class SleepEngine implements Listener {
             long time = domain.representative().world.getFullTime(domain.clock);
             Instant save = null;
             if (savedNight.rewind() != null) {
-                StateStore.ClockSnapshot saved = savedClock(domain);
-                if (saved != null && saved.time() == time) save = clockLastSaved(domain);
+                NightState.SavedClock saved = observeSavedClock(domain, clockLastSaved(domain));
+                if (saved != null && saved.time() == time) save = saved.timestamp();
             }
             domain.dormantNight = savedNight.resume(time, save);
         }
@@ -319,6 +326,14 @@ final class SleepEngine implements Listener {
             warnClockSave(domain, error);
             return null;
         }
+    }
+
+    private NightState.SavedClock observeSavedClock(Domain domain, Instant timestamp) {
+        if (timestamp == null || timestamp.equals(Instant.MIN)) return null;
+        // Pair the clock contents with the same completed save used as the rewind watermark.
+        StateStore.ClockSnapshot saved = savedClock(domain);
+        if (saved == null || !timestamp.equals(clockLastSaved(domain))) return null;
+        return new NightState.SavedClock(saved.time(), timestamp);
     }
 
     private PaperClockSave clockSave(Domain domain) throws ReflectiveOperationException {
@@ -721,10 +736,13 @@ final class SleepEngine implements Listener {
         boolean restored = restore(s);
         s.delivery.close();
         if (!restored) reason = "clock cleanup failed";
+        String message = "complete";
         if (reason == null && s.weather) {
             // Paper can reset weather timers even when another plugin vetoes the change.
             s.source.weatherAttempted = true;
-            reason = clearWeather(s).declinedReason();
+            WeatherOutcome outcome = clearWeather(s);
+            reason = outcome.declinedReason();
+            message = outcome.successMessage();
         }
         if (settings.debug()) {
             plugin.getLogger().info(s.source.world.getName() + " sleep " + (reason == null ? "completed" : reason)
@@ -747,12 +765,7 @@ final class SleepEngine implements Listener {
             clearWeather(s);
         }
         grantBenefits(s);
-        Settings.Weather weather = s.source.rules.weather();
-        String message = !s.weather ? "complete" : weather.rain() && weather.thunder() ? "weather"
-            : weather.rain() ? "weather-rain" : "weather-thunder";
-        if (!s.weather || !settings.messages().get("weather").isBlank()) {
-            show(s, message, 0, 1, false, null);
-        }
+        show(s, message, 0, 1, false, null);
     }
 
     private void grantBenefits(Session s) {
@@ -773,6 +786,8 @@ final class SleepEngine implements Listener {
         RestWorld local = s.source;
         World world = local.world;
         Settings.Weather rules = local.rules.weather();
+        boolean rainRequested = rules.rain() && world.hasStorm();
+        boolean thunderRequested = rules.thunder() && world.isThundering();
         local.clearingWeather = s;
         try {
             if (rules.thunder() && !s.thunderChanged && world.isThundering() && weatherAdvances(world)) {
@@ -781,7 +796,8 @@ final class SleepEngine implements Listener {
             if (rules.rain() && !s.rainChanged && world.hasStorm() && weatherAdvances(world)) {
                 world.setStorm(false);
             }
-            return new WeatherOutcome(rules.rain() && world.hasStorm(), rules.thunder() && world.isThundering());
+            return new WeatherOutcome(rainRequested, thunderRequested,
+                rules.rain() && world.hasStorm(), rules.thunder() && world.isThundering());
         } finally {
             local.clearingWeather = null;
         }
@@ -830,7 +846,7 @@ final class SleepEngine implements Listener {
         long night = WarpPlan.day(time);
         Settings.Protection rules = domain.protection;
         if (domain.sampled && time < domain.lastTime) {
-            appliedTimeChange(domain, domain.lastTime, time, null);
+            appliedTimeChange(domain, domain.lastTime, time, null, null);
         }
         if (rules.enabled() && domain.night.tracked() && (domain.session == null || domain.session.plan == null)) {
             if (domain.sampled) {
@@ -1051,11 +1067,15 @@ final class SleepEngine implements Listener {
         verifyTimeChange(domain);
         long before = domain.representative().world.getFullTime(domain.clock);
         Instant saveBefore = null;
+        NightState.SavedClock savedClock = null;
         long resolved = Math.max(domain.night.resolved(), domain.dormantNight.resolved());
         if (event.getSkipAmount() < 0 && WarpPlan.day(Math.max(0, before + event.getSkipAmount())) < resolved) {
             saveBefore = clockLastSaved(domain);
+            if (domain.night.rewind() != null || domain.dormantNight.rewind() != null) {
+                savedClock = observeSavedClock(domain, saveBefore);
+            }
         }
-        domain.timeChange = new TimeChange(event, before, saveBefore);
+        domain.timeChange = new TimeChange(event, before, saveBefore, savedClock);
         Bukkit.getScheduler().runTask(plugin, () -> {
             if (domains.get(domain.key) == domain && domain.timeChange != null && domain.timeChange.event() == event) {
                 verifyTimeChange(domain);
@@ -1071,14 +1091,15 @@ final class SleepEngine implements Listener {
         if (change.event().isCancelled() || amount == 0) return;
         long after = domain.representative().world.getFullTime(domain.clock);
         if (after < change.before() || amount > 0 && after - change.before() >= amount) {
-            appliedTimeChange(domain, change.before(), after, change.saveBefore());
+            appliedTimeChange(domain, change.before(), after, change.saveBefore(), change.savedClock());
         }
     }
 
-    private void appliedTimeChange(Domain domain, long before, long after, Instant saveBefore) {
+    private void appliedTimeChange(Domain domain, long before, long after, Instant saveBefore,
+                                   NightState.SavedClock savedClock) {
         if (domain.session != null) domain.session.externalTime = true;
-        domain.dormantNight = domain.dormantNight.timeChanged(before, after, saveBefore);
-        updateNight(domain, domain.night.timeChanged(before, after, saveBefore));
+        domain.dormantNight = domain.dormantNight.timeChanged(before, after, saveBefore, savedClock);
+        updateNight(domain, domain.night.timeChanged(before, after, saveBefore, savedClock));
         domain.sampled = false;
     }
 

@@ -27,6 +27,36 @@ class SettingsTest {
     }
 
     @Test
+    void daytimeWeatherTemplatesRespectLegacyAndFieldOverrides() throws Exception {
+        var stock = settings("{}").messages();
+        String legacyStock = "<aqua>The storm in <world> has cleared.</aqua>";
+        assertEquals(stock, settings("messages: {weather: '" + legacyStock + "'}").messages());
+        assertEquals("<aqua>The rain in <world> has cleared.</aqua>", stock.get("weather-rain"));
+        assertEquals("<aqua>The thunder in <world> has cleared.</aqua>", stock.get("weather-thunder"));
+
+        var legacy = settings("messages: {weather: 'Storm passed in <world>'}").messages();
+        assertEquals(legacy.get("weather"), legacy.get("weather-rain"));
+        assertEquals(legacy.get("weather"), legacy.get("weather-thunder"));
+
+        var explicit = settings("""
+            messages:
+              weather: 'Storm passed'
+              weather-rain: 'Rain stopped'
+              weather-thunder: ''
+            """).messages();
+        assertEquals("Storm passed", explicit.get("weather"));
+        assertEquals("Rain stopped", explicit.get("weather-rain"));
+        assertEquals("", explicit.get("weather-thunder"));
+
+        var muted = settings("messages: {weather: '  ', weather-rain: 'Rain stopped'}").messages();
+        assertTrue(muted.get("weather").isBlank());
+        assertTrue(muted.get("weather-rain").isBlank());
+        assertTrue(muted.get("weather-thunder").isBlank());
+        assertEquals(stock.get("cancelled"), muted.get("cancelled"));
+        assertEquals(stock.get("complete"), muted.get("complete"));
+    }
+
+    @Test
     void worldOverridesInheritBothDefaultLayers() throws Exception {
         var settings = settings("""
             defaults:

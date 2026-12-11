@@ -13,6 +13,8 @@ import org.bukkit.configuration.file.YamlConfiguration;
 
 record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<String, String> messages,
                 Afk afk, int inactivitySeconds, boolean debug) {
+    private static final String LEGACY_STOCK_WEATHER = "<aqua>The storm in <world> has cleared.</aqua>";
+
     enum Requirement { COUNT, PERCENTAGE, ALL }
     enum Mode { INSTANT, TIME_WARP }
     enum Curve {
@@ -117,6 +119,16 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
             if (!(value instanceof String template)) throw invalid("messages." + key, "text");
             MiniMessage.miniMessage().deserialize(template);
             messages.put(key, template);
+        }
+        String weather = messages.get("weather");
+        String wording = weather.strip();
+        boolean legacyCustomized = !wording.equals(LEGACY_STOCK_WEATHER)
+            && !wording.equals(templates.defaults.getString("weather").strip());
+        for (String key : new String[] {"weather-rain", "weather-thunder"}) {
+            boolean explicit = templates.overrides != null && templates.overrides.contains(key, true);
+            if (wording.isEmpty() || (legacyCustomized && !explicit)) {
+                messages.put(key, weather);
+            }
         }
         return new Settings(defaults, Map.copyOf(worlds), Map.copyOf(messages),
             root.choice("afk.provider", Afk.class), root.integer("afk.inactivity-seconds", 1, 86400),

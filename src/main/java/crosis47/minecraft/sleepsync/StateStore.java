@@ -92,11 +92,13 @@ final class StateStore {
                     if (preference != Settings.Preference.DEFAULT) preferences.put(UUID.fromString(key.substring(9)), preference);
                 } else if (key.startsWith("night.")) {
                     NightState night = readNight(value, legacyNight);
-                    String rewind = properties.getProperty("rewind." + key.substring(6));
+                    String domain = key.substring(6);
+                    String rewind = properties.getProperty("rewind." + domain);
                     if (rewind != null) {
-                        night = new NightState(night.players(), night.natural(), night.resolved(), readRewind(rewind));
+                        night = new NightState(night.players(), night.natural(), night.resolved(),
+                            readRewind(rewind, properties.getProperty("rewind-checkpoint." + domain)));
                     }
-                    if (!night.equals(NightState.EMPTY)) nights.put(key.substring(6), night);
+                    if (!night.equals(NightState.EMPTY)) nights.put(domain, night);
                 } else if (key.startsWith("clock.")) {
                     Recovery record = readRecovery(value, legacyClock);
                     if (!record.writes().isEmpty()) recovery.put(key.substring(6), record);
@@ -142,11 +144,19 @@ final class StateStore {
         return new NightState(Map.copyOf(players), Long.parseLong(fields[0]), Long.parseLong(fields[1]));
     }
 
-    private static NightState.Rewind readRewind(String value) {
+    private static NightState.Rewind readRewind(String value, String checkpointValue) {
         String[] fields = value.split(",", -1);
         if (fields.length != 4) throw new IllegalArgumentException(value);
         Instant saved = fields[3].isEmpty() ? null : Instant.parse(fields[3]);
-        return new NightState.Rewind(Long.parseLong(fields[0]), Long.parseLong(fields[1]), Long.parseLong(fields[2]), saved);
+        NightState.Checkpoint checkpoint = null;
+        if (checkpointValue != null) {
+            String[] parts = checkpointValue.split(",", -1);
+            if (parts.length != 3) throw new IllegalArgumentException(checkpointValue);
+            var clock = new NightState.SavedClock(Long.parseLong(parts[1]), Instant.parse(parts[2]));
+            checkpoint = new NightState.Checkpoint(clock, Long.parseLong(parts[0]));
+        }
+        return new NightState.Rewind(Long.parseLong(fields[0]), Long.parseLong(fields[1]), Long.parseLong(fields[2]),
+            saved, checkpoint);
     }
 
     private static float parseRate(String value) {
@@ -245,6 +255,11 @@ final class StateStore {
             if (rewind != null) {
                 data.setProperty("rewind." + key, rewind.previousResolved() + "," + rewind.source() + ","
                     + rewind.destination() + "," + Objects.toString(rewind.saveBefore(), ""));
+                NightState.Checkpoint checkpoint = rewind.checkpoint();
+                if (checkpoint != null) {
+                    data.setProperty("rewind-checkpoint." + key, checkpoint.resolved() + ","
+                        + checkpoint.clock().time() + "," + checkpoint.clock().timestamp());
+                }
             }
         });
         recovery.forEach((key, r) -> data.setProperty("clock." + key, r.writes().stream()

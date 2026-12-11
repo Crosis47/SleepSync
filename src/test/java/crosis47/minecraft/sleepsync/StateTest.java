@@ -1,6 +1,7 @@
 package crosis47.minecraft.sleepsync;
 
 import static org.junit.jupiter.api.Assertions.*;
+import crosis47.minecraft.sleepsync.NightState.SavedClock;
 import crosis47.minecraft.sleepsync.StateStore.ClockSnapshot;
 import crosis47.minecraft.sleepsync.StateStore.RateWrite;
 import crosis47.minecraft.sleepsync.StateStore.Recovery;
@@ -82,12 +83,12 @@ class StateTest {
         var night = new NightState(Map.of(ALEX, new NightState.Streak(1, 1), STEVE, new NightState.Streak(3, 1)),
             11, 10);
         long before = 11 * 24000L + 16000;
-        assertEquals(night, night.timeChanged(before, before, null));
-        assertEquals(night.interruptNatural(), night.timeChanged(before, before + 24000, null));
-        assertEquals(night.interruptNatural(), night.timeChanged(before, 10 * 24000L + 12000, null));
+        assertEquals(night, night.timeChanged(before, before, null, null));
+        assertEquals(night.interruptNatural(), night.timeChanged(before, before + 24000, null, null));
+        assertEquals(night.interruptNatural(), night.timeChanged(before, 10 * 24000L + 12000, null, null));
 
         long destination = 7 * 24000L + 13000;
-        NightState rewound = night.timeChanged(before, destination, Instant.EPOCH);
+        NightState rewound = night.timeChanged(before, destination, Instant.EPOCH, null);
         assertEquals(night.players(), rewound.players());
         assertEquals(-1, rewound.natural());
         assertEquals(6, rewound.resolved());
@@ -96,7 +97,7 @@ class StateTest {
         NightState skipped = rewound.skip(7, Set.of(ALEX), false, rules);
         assertEquals(new NightState.Streak(2, 0), skipped.streak(ALEX));
         assertEquals(new NightState.Streak(3, 2), skipped.streak(STEVE));
-        assertEquals(skipped, skipped.timeChanged(destination + 100, destination, null));
+        assertEquals(skipped, skipped.timeChanged(destination + 100, destination, null, null));
         assertEquals(skipped, skipped.skip(7, Set.of(ALEX), false, rules));
         assertEquals(skipped, skipped.observeNight(7).finishNaturally(7, rules));
 
@@ -114,7 +115,7 @@ class StateTest {
         Instant earlier = Instant.EPOCH;
         Instant later = earlier.plusSeconds(1);
         var original = NightState.EMPTY.skip(8, Set.of(ALEX), false, TWO_NIGHTS);
-        var rewound = original.timeChanged(9 * 24000L, destination, earlier).observeNight(6);
+        var rewound = original.timeChanged(9 * 24000L, destination, earlier, null).observeNight(6);
         state.night("sample", rewound);
         NightState loaded = new StateStore(file).night("sample");
         assertEquals(rewound, loaded);
@@ -137,6 +138,107 @@ class StateTest {
         assertEquals(completed, new StateStore(file).night("sample").resume(destination, later));
         assertEquals(2, completed.streak(ALEX).skips());
         assertEquals(completed, completed.skip(6, Set.of(ALEX), false, TWO_NIGHTS));
+    }
+
+    @Test
+    void readsOlderVersionThreeRewindsWithOrWithoutATimestamp(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        Files.writeString(file, """
+            version=3
+            night.known=-1,15
+            rewind.known=20,504000,384000,1970-01-01T00:00:00Z
+            night.unknown=-1,15
+            rewind.unknown=20,504000,384000,
+            """);
+        var state = new StateStore(file);
+        long day17 = 17 * 24000L;
+        Instant later = Instant.EPOCH.plusSeconds(1);
+        assertEquals(15, state.night("known").resume(day17, later).resolved());
+        assertEquals(20, state.night("unknown").resume(day17, later).resolved());
+    }
+
+    @Test
+    void savedFirstRewindRemainsUsableUntilPaperSavesTheSecond(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        var rules = new Settings.Protection(true, 4, 3, true, true);
+        Instant firstSave = Instant.EPOCH.plusSeconds(1);
+        long day17 = 17 * 24000L;
+        long destination = 12 * 24000L + 13000;
+        NightState credited = creditedRewind(rules);
+        var state = new StateStore(file);
+        state.night("sample", credited);
+        NightState control = new StateStore(file).night("sample").resume(day17, firstSave);
+        assertEquals(16, control.resolved());
+
+        var twice = credited.timeChanged(day17, destination, firstSave, new SavedClock(day17, firstSave));
+        assertEquals(credited.players(), twice.players());
+        assertEquals(11, twice.resolved());
+        assertEquals(-1, twice.natural());
+        state.night("sample", twice.observeNight(12));
+        NightState loaded = new StateStore(file).night("sample");
+
+        NightState resumed = loaded.resume(day17, firstSave);
+        assertEquals(control, resumed);
+        assertEquals(new NightState.Streak(2, 0), resumed.streak(ALEX));
+        assertEquals(new NightState.Streak(4, 1), resumed.streak(STEVE));
+        assertEquals(resumed, resumed.skip(16, Set.of(ALEX), false, rules));
+        NightState next = resumed.skip(17, Set.of(ALEX), false, rules);
+        assertEquals(new NightState.Streak(3, 0), next.streak(ALEX));
+        assertEquals(new NightState.Streak(4, 2), next.streak(STEVE));
+        assertEquals(17, next.resolved());
+        assertEquals(next, next.skip(17, Set.of(ALEX), false, rules));
+
+        NightState secondSaved = loaded.resume(destination, firstSave.plusSeconds(1));
+        assertEquals(11, secondSaved.resolved());
+        assertEquals(credited.players(), secondSaved.players());
+        assertEquals(secondSaved, secondSaved.finishNaturally(12, rules));
+        // The earlier checkpoint requires both the saved time and the save timestamp.
+        assertEquals(20, loaded.resume(day17 - 1, firstSave).resolved());
+        assertEquals(20, loaded.resume(day17, firstSave.plusSeconds(1)).resolved());
+        assertEquals(20, loaded.resume(day17, null).resolved());
+
+        NightState caughtUp = loaded.skip(21, Set.of(ALEX), false, rules);
+        state.night("sample", caughtUp);
+        NightState reloaded = new StateStore(file).night("sample");
+        assertEquals(new NightState(caughtUp.players(), -1, 16), reloaded.resume(day17, firstSave));
+        assertEquals(new NightState(caughtUp.players(), -1, 21), reloaded.resume(day17, null));
+    }
+
+    @Test
+    void twoUnsavedRewindsKeepTheOriginalBoundary(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        NightState credited = creditedRewind(TWO_NIGHTS);
+        long day17 = 17 * 24000L;
+        // This snapshot predates both rewinds even though its time is in the first window.
+        var stale = new SavedClock(day17, Instant.EPOCH);
+        var twice = credited.timeChanged(day17, 12 * 24000L, stale.timestamp(), stale);
+        new StateStore(file).night("sample", twice);
+        assertEquals(new NightState(credited.players(), -1, 20),
+            new StateStore(file).night("sample").resume(stale.time(), stale.timestamp()));
+    }
+
+    @Test
+    void unavailableSaveObservationCannotEstablishAnEarlierCheckpoint(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        NightState credited = creditedRewind(TWO_NIGHTS);
+        long day17 = 17 * 24000L;
+        long destination = 12 * 24000L;
+        Instant firstSave = Instant.EPOCH.plusSeconds(1);
+        var state = new StateStore(file);
+        state.night("sample", credited.timeChanged(day17, destination, firstSave, null));
+        NightState loaded = new StateStore(file).night("sample");
+        assertEquals(new NightState(credited.players(), -1, 20), loaded.resume(day17, firstSave));
+        assertEquals(new NightState(credited.players(), -1, 11), loaded.resume(destination, firstSave.plusSeconds(1)));
+        state.night("sample", credited.timeChanged(day17, destination, null, null));
+        assertEquals(new NightState(credited.players(), -1, 20),
+            new StateStore(file).night("sample").resume(destination, firstSave.plusSeconds(1)));
+    }
+
+    private static NightState creditedRewind(Settings.Protection rules) {
+        var original = new NightState(Map.of(ALEX, new NightState.Streak(1, 0),
+            STEVE, new NightState.Streak(rules.limit(), 0)), -1, 20);
+        return original.timeChanged(21 * 24000L, 16 * 24000L, Instant.EPOCH, null)
+            .skip(16, Set.of(ALEX), false, rules).observeNight(17);
     }
 
     @Test

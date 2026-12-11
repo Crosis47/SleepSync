@@ -134,7 +134,9 @@ messages:
   warp: '<gold>Advancing to morning <progress>% <gray>(<rate>x, <remaining> s)</gray></gold>'
   cancelled: '<gray>Sleep cancelled in <world> <dark_gray>(<reason>)</dark_gray>.</gray>'
   complete: '<gold>Good morning, <world>!</gold>'
-  # Set weather to '' to silence all successful weather announcements.
+  # Set weather to '' to silence all successful daytime weather announcements.
+  # When both fields clear, use weather. When only one clears, use its explicit template (even if blank).
+  # If that template is absent, use a customized weather template or the bundled single-field wording.
   weather: '<aqua>The storm in <world> has cleared.</aqua>'
   weather-rain: '<aqua>The rain in <world> has cleared.</aqua>'
   weather-thunder: '<aqua>The thunder in <world> has cleared.</aqua>'

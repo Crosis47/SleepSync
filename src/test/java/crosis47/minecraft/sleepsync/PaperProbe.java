@@ -60,7 +60,8 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     private int initial;
     private PlayerBedEnterEvent.BedEnterResult lastBedResult;
 
-    private record WeatherCase(boolean rain, boolean thunder, boolean vetoRain, boolean vetoThunder, String notice) {}
+    private record WeatherCase(boolean rain, boolean thunder, boolean vetoRain, boolean vetoThunder,
+                               String templates, String notice) {}
 
     @Override
     public void onEnable() {
@@ -116,9 +117,10 @@ public final class PaperProbe extends JavaPlugin implements Listener {
             case "independent" -> later(30, this::vetoedBed);
             case "weather" -> later(30, this::weather);
             case "notices" -> later(30, this::notices);
-            case "night-rewind", "night-stale" -> later(30, () -> prepareRewind(mode.equals("night-rewind")));
+            case "night-rewind", "night-stale", "night-consecutive" -> later(30, () -> prepareRewind(mode));
             case "night-rewind-restart", "night-stale-restart" -> later(30,
                 () -> completeRewind(mode.equals("night-rewind-restart")));
+            case "night-consecutive-restart" -> later(30, this::completeConsecutiveRewind);
             default -> later(30, () -> crashAfterTakeover(mode));
         }
     }
@@ -305,21 +307,41 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         world.setGameRule(GameRules.PLAYERS_SLEEPING_PERCENTAGE, 100);
         check(second.performCommand("sleepsync insomnia on"), "awake player could not opt in to shared rest");
         second.addAttachment(this, "sleepsync.notify.chat", false);
+        String legacy = "{weather: '<aqua>Probe storm cleared in <world>.</aqua>'}";
         List<WeatherCase> cases = List.of(
-            new WeatherCase(true, true, false, false, "Probe storm cleared in world."),
-            new WeatherCase(true, true, true, true, "weather clearing was declined, rain and thunder remain"),
-            new WeatherCase(true, false, false, false, "The rain in world has cleared."),
-            new WeatherCase(false, true, false, false, "The thunder in world has cleared."),
-            new WeatherCase(true, true, true, false, "weather clearing was declined, rain remains"),
-            new WeatherCase(true, true, false, true, "weather clearing was declined, thunder remains"));
+            new WeatherCase(true, true, false, false, legacy, "Probe storm cleared in world."),
+            new WeatherCase(true, true, true, true, legacy, "weather clearing was declined, rain and thunder remain"),
+            new WeatherCase(true, false, false, false, legacy, "Probe storm cleared in world."),
+            new WeatherCase(false, true, false, false, "{}", "The thunder in world has cleared."),
+            new WeatherCase(true, false, false, false,
+                "{weather: 'Probe storm cleared', weather-rain: 'Probe rain cleared in <world>.'}",
+                "Probe rain cleared in world."),
+            new WeatherCase(true, false, false, false, "{weather: '', weather-rain: 'Probe rain cleared'}", ""),
+            new WeatherCase(true, true, true, false, legacy, "weather clearing was declined, rain remains"),
+            new WeatherCase(true, true, false, true, legacy, "weather clearing was declined, thunder remains"),
+            new WeatherCase(false, true, false, true, legacy, "weather clearing was declined, thunder remains"),
+            new WeatherCase(true, false, true, false, "{weather: ''}", "weather clearing was declined, rain remains"));
         weatherCases(previous, cases, 0);
     }
 
     private void weatherCases(String previous, List<WeatherCase> cases, int index) {
         if (index == cases.size()) {
             check(weatherNotices(second).isEmpty(), "weather chat ignored notification permission");
-            getLogger().info("SLEEPSYNC_WEATHER_PASS");
-            Bukkit.shutdown();
+            check(first.isSleeping(), "vetoed daytime sleeper left before the night check");
+            long night = world.getFullTime(clock) / 24000 * 24000 + 13000;
+            world.setFullTime(clock, night);
+            world.setClockPaused(clock, false);
+            later(3, () -> {
+                sleep(second, secondBed);
+                await("independent night completion after daytime veto", 200,
+                    () -> !first.isSleeping() && !second.isSleeping()
+                        && world.getFullTime(clock) >= night + 11000 && rate() == 1.5f,
+                    () -> {
+                        check(skips(first) == 0 && skips(second) == 1, "night completion did not credit Night Protection");
+                        getLogger().info("SLEEPSYNC_WEATHER_PASS");
+                        Bukkit.shutdown();
+                    });
+            });
             return;
         }
         WeatherCase test = cases.get(index);
@@ -328,7 +350,7 @@ public final class PaperProbe extends JavaPlugin implements Listener {
                 clear-rain: %b
                 clear-thunder: %b
               time-warp:""".indent(2).stripTrailing().formatted(test.rain(), test.thunder()))
-            + "\nmessages:\n  weather: '<aqua>Probe storm cleared in <world>.</aqua>'\n");
+            + "\nmessages: " + test.templates() + "\n");
         world.setStorm(true);
         world.setThundering(true);
         world.setWeatherDuration(6000);
@@ -347,7 +369,7 @@ public final class PaperProbe extends JavaPlugin implements Listener {
                         later(5, () -> weatherAttempt(cases.getFirst(), true, next));
                     });
                 } else {
-                    if (first.isSleeping()) first.wakeup(false);
+                    if (index + 1 < cases.size() && first.isSleeping()) first.wakeup(false);
                     later(5, next);
                 }
             })));
@@ -363,8 +385,10 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         weatherTimeSkips = 0;
         second.setStatistic(Statistic.TIME_SINCE_REST, 500);
         check(world.hasStorm() && world.isThundering() && !world.isDayTime(), "storm unavailable for " + test);
+        int started = Bukkit.getCurrentTick();
         if (enterBed) sleep(first, firstBed);
-        later(20, () -> {
+        await("first weather setter event for " + test, 100, () -> rainAttempts != 0 || thunderAttempts != 0, () -> {
+            int attemptTicks = Bukkit.getCurrentTick() - started;
             checkWeatherAttempts(test);
             // Once the attempted setters have run, put known timers on the vetoed fields.
             if (test.vetoRain()) world.setWeatherDuration(6000);
@@ -385,8 +409,13 @@ public final class PaperProbe extends JavaPlugin implements Listener {
                     "unexpected shared rest for " + test);
                 List<String> all = weatherNotices(first);
                 List<String> notices = all.subList(beforeNotices, all.size());
-                check(notices.size() == 1 && notices.getFirst().contains(test.notice()),
-                    "expected one weather notice for " + test + ", got " + notices);
+                int expectedNotices = test.notice().isEmpty() ? 0 : 1;
+                check(notices.size() == expectedNotices
+                        && (expectedNotices == 0 || notices.getFirst().contains(test.notice())),
+                    "expected " + expectedNotices + " weather notices for " + test + ", got " + notices);
+                getLogger().info("Weather probe " + test + ": rain/thunder attempts "
+                    + rainAttempts + "/" + thunderAttempts + ", notices " + notices.size()
+                    + ", first observed after " + attemptTicks + " ticks");
                 weatherCase = null;
                 next.run();
             });
@@ -403,7 +432,8 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     private List<String> weatherNotices(Player player) {
         try (var lines = Files.lines(Path.of(player.getName() + ".log"))) {
             return lines.filter(line -> line.startsWith("CHAT ") && (line.contains("has cleared.")
-                || line.contains("Probe storm cleared") || line.contains("weather clearing was declined"))).toList();
+                || line.contains("Probe storm cleared") || line.contains("Probe rain cleared")
+                || line.contains("weather clearing was declined"))).toList();
         } catch (IOException error) {
             throw new UncheckedIOException(error);
         }
@@ -486,7 +516,7 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         return savedState().getProperty("night." + world.getUID() + "/" + clock.getKey().asString(), "-1,-1").split(",");
     }
 
-    private void prepareRewind(boolean saveRewind) {
+    private void prepareRewind(String mode) {
         world.setAutoSave(false);
         world.setClockRate(clock, 1.5f);
         commandTime(18, 13000);
@@ -496,36 +526,69 @@ public final class PaperProbe extends JavaPlugin implements Listener {
             check(Long.parseLong(nightFields()[1]) == 20 && skips(first) == 1, "initial skip was not credited");
             check(protectionCommand("activate", second.getName()).stream().anyMatch(line -> line.contains("updated for")),
                 "activation success feedback was missing");
-            commandTime(22, 13000);
+            int sourceDay = mode.equals("night-consecutive") ? 21 : 22;
+            commandTime(sourceDay, 13000);
             later(25, () -> {
                 checkRewindProgress(1, 0, 20);
                 sleep(first, firstBed);
                 await("warp before interruption", 100, () -> rate() > 1.5f, () -> {
                     first.wakeup(false);
                     await("rate restored after interrupted warp", 50, () -> rate() == 1.5f,
-                        () -> applyRewind(saveRewind));
+                        () -> applyRewind(mode, sourceDay));
                 });
             });
         }));
     }
 
-    private void applyRewind(boolean saveRewind) {
+    private void applyRewind(String mode, int sourceDay) {
         checkRewindProgress(1, 0, 20);
         denyTimeChange = true;
         Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:time set " + (17 * 24000 + 13000));
         denyTimeChange = false;
         later(25, () -> {
-            check(Math.floorDiv(world.getFullTime(clock), 24000) == 22, "declined command changed Paper's clock");
+            check(Math.floorDiv(world.getFullTime(clock), 24000) == sourceDay, "declined command changed Paper's clock");
             checkRewindProgress(1, 0, 20);
-            commandTime(17, 13000);
+            boolean consecutive = mode.equals("night-consecutive");
+            int destinationDay = consecutive ? 16 : 17;
+            commandTime(destinationDay, 13000);
             later(25, () -> {
-                checkRewindProgress(1, 0, 16);
-                if (saveRewind) {
+                checkRewindProgress(1, 0, destinationDay - 1);
+                if (consecutive) {
+                    skipWithFirst(this::saveFirstRewindAndRewindAgain);
+                    return;
+                }
+                if (mode.equals("night-rewind")) {
                     check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all flush"), "could not save the rewind");
                 }
                 getLogger().info("SLEEPSYNC_REWIND_READY");
             });
         });
+    }
+
+    private void saveFirstRewindAndRewindAgain() {
+        checkRewindProgress(2, 1, 16);
+        check(Math.floorDiv(world.getFullTime(clock), 24000) == 17, "first rewind did not reach day 17");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all flush"), "could not save the first rewind");
+        commandTime(12, 13000);
+        later(5, () -> {
+            checkRewindProgress(2, 1, 11);
+            getLogger().info("SLEEPSYNC_REWIND_READY");
+        });
+    }
+
+    private void completeConsecutiveRewind() {
+        check(Math.floorDiv(world.getFullTime(clock), 24000) == 17, "Paper did not load the first rewind's save");
+        checkRewindProgress(2, 1, 16);
+        check(nightFields()[0].equals("-1"), "restart retained interrupted natural-night observation");
+        commandTime(16, 13000);
+        later(5, () -> skipWithFirst(() -> {
+            checkRewindProgress(2, 1, 16);
+            commandTime(17, 13000);
+            later(5, () -> skipWithFirst(() -> {
+                checkRewindProgress(3, 2, 17);
+                finishRewindProbe();
+            }));
+        }));
     }
 
     private void completeRewind(boolean saved) {

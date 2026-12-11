@@ -84,6 +84,8 @@ class PaperIntegration {
     void daytimeWeatherCompletionAndVetoes(@TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path run) throws Exception {
         int port = prepare(run, false);
         play(run, port, "weather", "SLEEPSYNC_WEATHER_PASS", false);
+        read(run.resolve("weather.log")).lines().filter(line -> line.contains("] Weather probe "))
+            .forEach(System.out::println);
     }
 
     @Test
@@ -144,6 +146,12 @@ class PaperIntegration {
     void savedRewindAllowsOneCreditAndAdministrativeChangesRequireSuccessfulWrites(
         @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path run) throws Exception {
         rewind(run, "night-rewind");
+    }
+
+    @Test
+    void savedFirstRewindSurvivesAnUnsavedSecondRewind(
+        @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path run) throws Exception {
+        rewind(run, "night-consecutive");
     }
 
     @Test
