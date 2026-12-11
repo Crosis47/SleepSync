@@ -1,5 +1,6 @@
 package crosis47.minecraft.sleepsync;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.channels.Channels;
@@ -72,6 +73,7 @@ final class StateStore {
     private final Map<String, NightState> nights = new HashMap<>();
     private final Map<String, Recovery> recovery = new HashMap<>();
     private final Map<UUID, Settings.Preference> preferences = new HashMap<>();
+    private byte[] encodedNonClock;
     private boolean dirty;
 
     StateStore(Path file) throws IOException {
@@ -174,14 +176,18 @@ final class StateStore {
     }
 
     void night(String key, NightState state) throws IOException {
-        dirty |= !night(key).equals(state);
-        if (state.equals(NightState.EMPTY)) nights.remove(key);
-        else nights.put(key, state);
+        if (!night(key).equals(state)) {
+            if (state.equals(NightState.EMPTY)) nights.remove(key);
+            else nights.put(key, state);
+            encodedNonClock = null;
+            dirty = true;
+        }
         flush();
     }
 
     void saveNight(String key, NightState state) throws IOException {
         NightState previous = nights.get(key);
+        byte[] previousEncoding = encodedNonClock;
         boolean wasDirty = dirty;
         try {
             dirty = true;
@@ -189,6 +195,7 @@ final class StateStore {
         } catch (IOException error) {
             if (previous == null) nights.remove(key);
             else nights.put(key, previous);
+            encodedNonClock = previousEncoding;
             dirty = wasDirty;
             throw error;
         }
@@ -213,6 +220,7 @@ final class StateStore {
     private void changePreference(UUID player, Settings.Preference preference) {
         if (preference == Settings.Preference.DEFAULT) preferences.remove(player);
         else preferences.put(player, preference);
+        encodedNonClock = null;
         dirty = true;
     }
 
@@ -239,8 +247,7 @@ final class StateStore {
         }
     }
 
-    void flush() throws IOException {
-        if (!dirty) return;
+    private byte[] encodeNonClock() throws IOException {
         Properties data = new Properties();
         data.setProperty("version", "3");
         preferences.forEach((player, preference) -> data.setProperty("insomnia." + player, preference.name()));
@@ -262,7 +269,22 @@ final class StateStore {
                 }
             }
         });
-        recovery.forEach((key, r) -> data.setProperty("clock." + key, r.writes().stream()
+        var output = new ByteArrayOutputStream();
+        data.store(output, null);
+        byte[] encoded = output.toByteArray();
+        // The clock properties supply a fresh header on every write.
+        int headerEnd = 0;
+        while (encoded[headerEnd] != '\n') {
+            headerEnd++;
+        }
+        return Arrays.copyOfRange(encoded, headerEnd + 1, encoded.length);
+    }
+
+    void flush() throws IOException {
+        if (!dirty) return;
+        if (encodedNonClock == null) encodedNonClock = encodeNonClock();
+        Properties clocks = new Properties();
+        recovery.forEach((key, r) -> clocks.setProperty("clock." + key, r.writes().stream()
             .map(write -> write.original() + "," + write.from() + "," + write.through() + "," + write.rate())
             .sorted().collect(Collectors.joining(";"))));
 
@@ -271,7 +293,9 @@ final class StateStore {
         try {
             try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-                data.store(Channels.newOutputStream(channel), "SleepSync state");
+                var output = Channels.newOutputStream(channel);
+                clocks.store(output, "SleepSync state");
+                output.write(encodedNonClock);
                 channel.force(true);
             }
             Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

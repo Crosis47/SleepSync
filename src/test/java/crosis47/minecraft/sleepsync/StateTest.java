@@ -255,6 +255,7 @@ class StateTest {
         Path child = Files.writeString(blocked.resolve("blocked"), "");
 
         assertThrows(IOException.class, () -> state.night("sample", pending));
+        assertThrows(IOException.class, () -> state.preference(STEVE, Settings.Preference.ENABLED));
         for (NightState change : java.util.List.of(pending.reset(null), pending.reset(ALEX), pending.activate(STEVE, TWO_NIGHTS))) {
             assertThrows(IOException.class, () -> state.saveNight("sample", change));
             assertEquals(pending, state.night("sample"));
@@ -263,13 +264,51 @@ class StateTest {
 
         Files.delete(child);
         Files.delete(blocked);
-        state.flush();
+        // Even an unchanged journal must retry the pending night and the rolled-back preference.
+        state.journal("other clock", recovery);
         var reloaded = new StateStore(file);
         assertEquals(pending, reloaded.night("sample"));
         assertEquals(Settings.Preference.DISABLED, reloaded.preference(STEVE));
         assertEquals(recovery, reloaded.recovery("other clock"));
         state.saveNight("sample", pending.reset(ALEX));
         assertEquals(pending.reset(ALEX), new StateStore(file).night("sample"));
+    }
+
+    @Test
+    void clockWritesKeepTheLatestPreferencesAndRewindCheckpoint(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        var state = new StateStore(file);
+        String key = "shared/minecraft:overworld";
+        var credited = creditedRewind(TWO_NIGHTS);
+        var recovery = Recovery.EMPTY.writing(new RateWrite(1.5f, 13000, 24000, 50f));
+        state.night(key, credited);
+        state.preference(STEVE, Settings.Preference.ENABLED);
+        state.journal(key, recovery);
+
+        Instant firstSave = Instant.EPOCH.plusSeconds(1);
+        long day17 = 17 * 24000L;
+        var twice = credited.timeChanged(day17, 12 * 24000L, firstSave, new SavedClock(day17, firstSave));
+        state.night(key, twice);
+        state.preference(STEVE, Settings.Preference.DISABLED);
+        recovery = recovery.writing(new RateWrite(1.5f, 14000, 24000, 75f));
+        state.journal(key, recovery);
+        var reloaded = new StateStore(file);
+        assertEquals(recovery, reloaded.recovery(key));
+        assertEquals(twice, reloaded.night(key));
+        assertEquals(16, reloaded.night(key).resume(day17, firstSave).resolved());
+        assertEquals(Settings.Preference.DISABLED, reloaded.preference(STEVE));
+
+        var adjusted = twice.reset(ALEX);
+        state.saveNight(key, adjusted);
+        state.preference(STEVE, Settings.Preference.DEFAULT);
+        state.journal(key, Recovery.EMPTY);
+        reloaded = new StateStore(file);
+        assertEquals(Recovery.EMPTY, reloaded.recovery(key));
+        assertEquals(adjusted, reloaded.night(key));
+        assertEquals(Settings.Preference.DEFAULT, reloaded.preference(STEVE));
+        state.saveNight(key, NightState.EMPTY);
+        state.journal(key, recovery);
+        assertEquals(NightState.EMPTY, new StateStore(file).night(key));
     }
 
     @Test
@@ -325,8 +364,13 @@ class StateTest {
         assertEquals(Settings.Preference.DISABLED, state.preference(STEVE));
         assertEquals(Set.of(1.5f), state.recovery("sample").originals(new ClockSnapshot(16000, 75)));
         assertTrue(state.recovery("sample").originals(new ClockSnapshot(16000, 1.5f)).isEmpty());
-        state.flush();
-        assertEquals(state.recovery("sample"), new StateStore(file).recovery("sample"));
+        // An unchanged clock journal is also a valid first write after loading legacy state.
+        state.journal("sample", state.recovery("sample"));
+        assertTrue(Files.readString(file).contains("version=3"));
+        var migrated = new StateStore(file);
+        assertEquals(state.night("sample"), migrated.night("sample"));
+        assertEquals(state.preference(STEVE), migrated.preference(STEVE));
+        assertEquals(state.recovery("sample"), migrated.recovery("sample"));
     }
 
     @Test

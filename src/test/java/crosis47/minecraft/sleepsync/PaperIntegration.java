@@ -109,6 +109,40 @@ class PaperIntegration {
         restart(run, "recovery", true);
     }
 
+    @Test
+    void leavesAnAmbiguousSavedWarpRateAlone(@TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path run)
+        throws Exception {
+        int port = prepare(run, false);
+        play(run, port, "unsaved-takeover", "SLEEPSYNC_TAKEOVER_PASS", true);
+        Path file = run.resolve("plugins/SleepSync/state.properties");
+        var properties = new java.util.Properties();
+        try (var input = Files.newInputStream(file)) {
+            properties.load(input);
+        }
+        String key = properties.stringPropertyNames().stream().filter(name -> name.startsWith("clock."))
+            .findFirst().orElseThrow().substring("clock.".length());
+        var state = new StateStore(file);
+        var recovery = state.recovery(key);
+        assertEquals(1, recovery.writes().size());
+        var saved = recovery.writes().iterator().next();
+        assertEquals(saved.from(), saved.through());
+        state.journal(key, recovery.writing(new StateStore.RateWrite(0.75f, saved.from(), saved.through(), saved.rate())));
+        restart(run, "ambiguous-restart", false);
+        String log = read(run.resolve("recovery.log"));
+        assertTrue(log.contains("Conflicting original clock rates"));
+        assertTrue(log.lines().anyMatch(line -> line.endsWith("SLEEPSYNC_RECOVERY_PASS rate=" + saved.rate())));
+    }
+
+    @Test
+    void keepsTheClockRateWhenTheJournalWriteFails(@TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path run)
+        throws Exception {
+        int port = prepare(run, false);
+        Path blocked = Files.createDirectory(run.resolve("plugins/SleepSync/state.properties.tmp"));
+        Files.writeString(blocked.resolve("blocked"), "");
+        play(run, port, "blocked-journal", "SLEEPSYNC_BLOCKED_JOURNAL_PASS", false);
+        assertTrue(read(run.resolve("blocked-journal.log")).contains("SleepEngine.applyRate("));
+    }
+
     private void restart(Path run, String mode, boolean expectRecovery) throws Exception {
         Path log = run.resolve("recovery.log");
         var server = server(run, log, mode);

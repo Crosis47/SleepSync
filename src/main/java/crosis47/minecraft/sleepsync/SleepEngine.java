@@ -101,6 +101,7 @@ final class SleepEngine implements Listener {
         private PaperClockSave clockSave;
         private boolean clockSaveUnavailable;
         private boolean clockSaveWarning;
+        private boolean retirementDue;
         private boolean queued;
         private boolean hadBeds;
         private boolean suppressed;
@@ -524,9 +525,11 @@ final class SleepEngine implements Listener {
     }
 
     private void tickSafely(Session session) {
-        if (session.source.domain.session != session) return;
+        Domain domain = session.source.domain;
+        if (domain.session != session) return;
         try {
             tick(session);
+            if (domain.retirementDue && domain.session == session) retireRecovery(domain);
         } catch (IOException | RuntimeException error) {
             plugin.getLogger().log(Level.SEVERE, "Sleep transition failed in " + session.source.world.getName(), error);
             finish(session, "clock or state error");
@@ -687,7 +690,9 @@ final class SleepEngine implements Listener {
         StateStore.RateWrite write = proposed == s.originalRate ? null
             : new StateStore.RateWrite(s.originalRate, time, s.target + 2, proposed);
         // A later warp cannot replace evidence for a snapshot Paper may still load.
+        if (domain.retirementDue) recovery = retainedRecovery(domain, recovery);
         state.journal(domain.key, write == null ? recovery : recovery.writing(write));
+        domain.retirementDue = false;
         try {
             s.source.world.setClockRate(domain.clock, proposed);
         } finally {
@@ -806,7 +811,10 @@ final class SleepEngine implements Listener {
     private void track() {
         for (Domain domain : domains.values()) {
             try {
-                retireRecovery(domain);
+                // Let the session combine this check with a rate write. Its tick also handles
+                // retirement when the rate stays the same, and the tracker handles ended sessions.
+                if (domain.session != null && domain.session.plan != null) domain.retirementDue = true;
+                else retireRecovery(domain);
                 if (!domain.managed()) continue;
                 trackNight(domain);
                 if (domain.hadBeds || domain.session != null) refresh(domain);
@@ -823,17 +831,24 @@ final class SleepEngine implements Listener {
     }
 
     private void retireRecovery(Domain domain) {
+        domain.retirementDue = false;
         StateStore.Recovery recovery = state.recovery(domain.key);
-        if (recovery.writes().isEmpty()) return;
-        StateStore.ClockSnapshot saved = savedClock(domain);
-        if (saved == null) return;
-        StateStore.RateWrite live = domain.session == null ? null : domain.session.rateWrite;
-        if (live != null && live.rate() != liveClock(domain).rate()) live = null;
+        StateStore.Recovery retained = retainedRecovery(domain, recovery);
+        if (retained.equals(recovery)) return;
         try {
-            state.journal(domain.key, recovery.retaining(saved, live));
+            state.journal(domain.key, retained);
         } catch (IOException error) {
             warnSave(error);
         }
+    }
+
+    private StateStore.Recovery retainedRecovery(Domain domain, StateStore.Recovery recovery) {
+        if (recovery.writes().isEmpty()) return recovery;
+        StateStore.ClockSnapshot saved = savedClock(domain);
+        if (saved == null) return recovery;
+        StateStore.RateWrite live = domain.session == null ? null : domain.session.rateWrite;
+        if (live != null && live.rate() != liveClock(domain).rate()) live = null;
+        return recovery.retaining(saved, live);
     }
 
     private void trackNight(Domain domain) {

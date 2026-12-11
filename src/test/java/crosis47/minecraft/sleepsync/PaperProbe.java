@@ -83,6 +83,14 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     private void begin(String mode) {
         world = Bukkit.getWorlds().getFirst();
         clock = world.getDefaultClock();
+        if (mode.equals("ambiguous-restart")) {
+            safely(() -> {
+                check(hasClockEvidence(), "restart discarded ambiguous evidence");
+                getLogger().info("SLEEPSYNC_RECOVERY_PASS rate=" + rate());
+                later(1, Bukkit::shutdown);
+            });
+            return;
+        }
         if (mode.equals("recovery") || mode.equals("external-restart")) {
             safely(() -> {
                 boolean recovered = mode.equals("recovery");
@@ -121,6 +129,7 @@ public final class PaperProbe extends JavaPlugin implements Listener {
             case "night-rewind-restart", "night-stale-restart" -> later(30,
                 () -> completeRewind(mode.equals("night-rewind-restart")));
             case "night-consecutive-restart" -> later(30, this::completeConsecutiveRewind);
+            case "blocked-journal" -> later(30, this::blockedJournal);
             default -> later(30, () -> crashAfterTakeover(mode));
         }
     }
@@ -758,6 +767,18 @@ public final class PaperProbe extends JavaPlugin implements Listener {
                         default -> getLogger().info("SLEEPSYNC_TAKEOVER_PASS");
                     }
                 });
+            });
+        });
+    }
+
+    private void blockedJournal() {
+        atNight(() -> {
+            sleep(first, firstBed);
+            later(45, () -> {
+                check(rate() == 1.5f && world.getTime() < 13200, "clock advanced at an unjournaled warp rate");
+                check(Files.notExists(stateFile()), "the blocked journal was unexpectedly written");
+                getLogger().info("SLEEPSYNC_BLOCKED_JOURNAL_PASS");
+                Bukkit.shutdown();
             });
         });
     }
