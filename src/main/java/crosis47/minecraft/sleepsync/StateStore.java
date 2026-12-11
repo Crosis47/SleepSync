@@ -42,19 +42,18 @@ final class StateStore {
         Properties properties = new Properties();
         try (InputStream input = Files.newInputStream(file)) {
             properties.load(input);
-            if (!"1".equals(properties.getProperty("version"))) throw new IOException("Unsupported SleepSync state version");
+            String version = properties.getProperty("version");
+            boolean legacy = "1".equals(version);
+            if (!legacy && !"2".equals(version)) throw new IOException("Unsupported SleepSync state version");
+            dirty = legacy;
             for (String key : properties.stringPropertyNames()) {
                 String value = properties.getProperty(key);
                 if (key.startsWith("insomnia.")) {
                     Settings.Preference preference = Settings.Preference.valueOf(value);
                     if (preference != Settings.Preference.DEFAULT) preferences.put(UUID.fromString(key.substring(9)), preference);
                 } else if (key.startsWith("night.")) {
-                    String[] fields = value.split(",", -1);
-                    int streak = Integer.parseInt(fields[0]);
-                    int remaining = Integer.parseInt(fields[1]);
-                    if (fields.length != 5 || streak < 0 || remaining < 0) throw new IllegalArgumentException(key);
-                    nights.put(key.substring(6), new NightState(streak, remaining, Long.parseLong(fields[2]),
-                        Long.parseLong(fields[3]), Long.parseLong(fields[4])));
+                    NightState night = readNight(value, legacy);
+                    if (!night.equals(NightState.EMPTY)) nights.put(key.substring(6), night);
                 } else if (key.startsWith("clock.")) {
                     String[] fields = value.split(",", 4);
                     float original = parseRate(fields[0]);
@@ -69,6 +68,23 @@ final class StateStore {
         } catch (IllegalArgumentException | IndexOutOfBoundsException error) {
             throw new IOException("Invalid SleepSync state at " + file, error);
         }
+    }
+
+    private static NightState readNight(String value, boolean legacy) {
+        String[] fields = value.split(",", -1);
+        if (legacy) {
+            if (fields.length != 5) throw new IllegalArgumentException(value);
+            // The old world-wide streak has no player attribution. Retain the last completed night.
+            return new NightState(Map.of(), -1, Long.parseLong(fields[4]));
+        }
+        Map<UUID, NightState.Streak> players = new HashMap<>();
+        for (int i = 2; i < fields.length; i += 3) {
+            int skips = Integer.parseInt(fields[i + 1]);
+            int waited = Integer.parseInt(fields[i + 2]);
+            if (skips < 1 || waited < 0) throw new IllegalArgumentException(value);
+            players.put(UUID.fromString(fields[i]), new NightState.Streak(skips, waited));
+        }
+        return new NightState(Map.copyOf(players), Long.parseLong(fields[0]), Long.parseLong(fields[1]));
     }
 
     private static float parseRate(String value) {
@@ -134,10 +150,16 @@ final class StateStore {
     void flush() throws IOException {
         if (!dirty) return;
         Properties data = new Properties();
-        data.setProperty("version", "1");
+        data.setProperty("version", "2");
         preferences.forEach((player, preference) -> data.setProperty("insomnia." + player, preference.name()));
-        nights.forEach((key, n) -> data.setProperty("night." + key,
-            n.streak() + "," + n.remaining() + "," + n.starts() + "," + n.natural() + "," + n.resolved()));
+        nights.forEach((key, n) -> {
+            StringBuilder value = new StringBuilder().append(n.natural()).append(',').append(n.resolved());
+            n.players().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+                value.append(',').append(entry.getKey()).append(',').append(entry.getValue().skips())
+                    .append(',').append(entry.getValue().nightsSinceSkip());
+            });
+            data.setProperty("night." + key, value.toString());
+        });
         recovery.forEach((key, r) -> data.setProperty("clock." + key, r.original() + "," + r.from() + ","
             + r.through() + "," + r.rates().stream().sorted().map(rate -> rate.toString()).collect(Collectors.joining(","))));
 

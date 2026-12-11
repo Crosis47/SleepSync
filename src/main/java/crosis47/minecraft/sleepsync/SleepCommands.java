@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.logging.Level;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
@@ -33,7 +34,7 @@ final class SleepCommands implements TabExecutor {
             case "status" -> {
                 if (!allowed(sender, "status")) return true;
                 World world = world(sender, args, 1);
-                if (world != null) engine.status(world, false).forEach(sender::sendMessage);
+                if (world != null) engine.status(world, false, playerId(sender)).forEach(sender::sendMessage);
             }
             case "reload" -> {
                 if (!allowed(sender, "reload")) return true;
@@ -104,28 +105,64 @@ final class SleepCommands implements TabExecutor {
 
     private void protection(CommandSender sender, String[] args) {
         if (args.length < 2) {
-            usage(sender, "protection <status|reset|activate|deactivate> [world]");
+            usage(sender, "protection <status|reset|activate|deactivate> [world] [player]");
             return;
         }
         String action = lower(args[1]);
         if (!protectionActions(sender).contains(action)) {
             if (List.of("status", "reset", "activate", "deactivate").contains(action)) {
                 allowed(sender, action.equals("status") ? "protection.status" : "protection.manage");
-            } else usage(sender, "protection <status|reset|activate|deactivate> [world]");
+            } else usage(sender, "protection <status|reset|activate|deactivate> [world] [player]");
             return;
         }
-        World world = world(sender, args, 2);
+        World world = world(sender, args, 2, 1);
         if (world == null) return;
-        if (action.equals("status")) engine.status(world, true).forEach(sender::sendMessage);
-        else if (engine.protectionAction(world, action)) {
-            sender.sendMessage("Night Protection updated for " + world.getName() + ".");
-            engine.status(world, true).forEach(sender::sendMessage);
+        boolean explicitTarget = args.length == 4;
+        UUID target = action.equals("reset") ? null : playerId(sender);
+        if (explicitTarget) {
+            if (!allowed(sender, "protection.manage")) return;
+            target = protectionTarget(args[3]);
+            if (target == null) {
+                sender.sendMessage("Specify an online player name or a player UUID.");
+                return;
+            }
+        }
+        if (action.equals("status")) {
+            if (explicitTarget) sender.sendMessage("Night Protection for " + args[3]);
+            engine.status(world, true, target).forEach(sender::sendMessage);
+            return;
+        }
+        if (target == null && !action.equals("reset")) {
+            sender.sendMessage("Specify a player for this Night Protection action.");
+            return;
+        }
+        if (engine.protectionAction(world, action, target)) {
+            sender.sendMessage("Night Protection updated for " + (explicitTarget ? args[3] + " in " : "") + world.getName() + ".");
+            engine.status(world, true, target).forEach(sender::sendMessage);
         } else sender.sendMessage("Night Protection is unavailable for that world.");
     }
 
+    private static UUID playerId(CommandSender sender) {
+        return sender instanceof Player player ? player.getUniqueId() : null;
+    }
+
+    private static UUID protectionTarget(String value) {
+        Player online = Bukkit.getPlayerExact(value);
+        if (online != null) return online.getUniqueId();
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
     private static World world(CommandSender sender, String[] args, int index) {
-        if (args.length > index + 1) {
-            sender.sendMessage("Specify one loaded world name or namespaced key.");
+        return world(sender, args, index, 0);
+    }
+
+    private static World world(CommandSender sender, String[] args, int index, int extra) {
+        if (args.length > index + 1 + extra) {
+            sender.sendMessage("Specify one loaded world name or namespaced key" + (extra == 1 ? " and at most one player." : "."));
             return null;
         }
         if (args.length <= index) {
@@ -181,7 +218,7 @@ final class SleepCommands implements TabExecutor {
             switch (action) {
                 case "status", "cancel" -> usage(sender, action + " [world]");
                 case "insomnia" -> usage(sender, "insomnia [on|off|default]");
-                case "protection" -> usage(sender, "protection <" + String.join("|", protectionActions(sender)) + "> [world]");
+                case "protection" -> usage(sender, "protection <" + String.join("|", protectionActions(sender)) + "> [world] [player]");
                 default -> usage(sender, action);
             }
         }
@@ -204,6 +241,9 @@ final class SleepCommands implements TabExecutor {
             };
         } else if (args.length == 3 && action.equals("protection") && protectionActions(sender).contains(lower(args[1]))) {
             choices = worldNames();
+        } else if (args.length == 4 && action.equals("protection") && protectionActions(sender).contains(lower(args[1]))
+            && sender.hasPermission("sleepsync.protection.manage")) {
+            choices = Bukkit.getOnlinePlayers().stream().map(Player::getName).sorted().toList();
         }
         String prefix = lower(args[args.length - 1]);
         return choices.stream().filter(choice -> lower(choice).startsWith(prefix)).toList();

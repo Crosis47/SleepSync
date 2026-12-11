@@ -33,7 +33,6 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
         }
     }
     enum Preference { DEFAULT, ENABLED, DISABLED }
-    enum Policy { NATURAL_NIGHT, ALL_PLAYERS, PERCENTAGE, COUNT }
     enum DaytimeStorm { CLEAR_WEATHER, VANILLA }
     enum Afk { AUTO, PAPER, OFF }
 
@@ -80,18 +79,7 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
             return audience.includes(eligible, sleeping) && enabled(preference);
         }
     }
-    record Protection(boolean enabled, int limit, int nights, Policy policy, double percent, int players,
-                      boolean soloExempt, boolean resetNatural, boolean resetMulti, boolean persist) {
-        int required(int ordinary, int eligible) {
-            int protectedRequirement = switch (policy) {
-                case NATURAL_NIGHT -> Integer.MAX_VALUE;
-                case ALL_PLAYERS -> eligible;
-                case PERCENTAGE -> (int) Math.ceil(eligible * percent / 100);
-                case COUNT -> players;
-            };
-            return Math.max(ordinary, protectedRequirement);
-        }
-    }
+    record Protection(boolean enabled, int limit, int nights, boolean soloExempt, boolean persist) {}
     record Weather(boolean rain, boolean thunder, DaytimeStorm daytime) {}
     record Notices(boolean chat, boolean actionBar, boolean bossBar, boolean titles) {}
     record WorldSettings(boolean enabled, Sleep sleep, Exclusions exclusions, Warp warp, Insomnia insomnia,
@@ -172,9 +160,7 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
         Values n = v.child("night-protection");
         Protection protection = new Protection(n.flag("enabled"),
             n.integer("max-consecutive-single-sleeper-skips", 1, 100000), n.integer("protected-nights", 1, 100000),
-            n.choice("policy", Policy.class), n.number("required-percentage", 0.01, 100),
-            n.integer("required-players", 1, 100000), n.flag("exempt-solo-players"),
-            n.flag("reset-counter-on.natural-night"), n.flag("reset-counter-on.multi-player-skip"), n.flag("persist-state"));
+            n.flag("exempt-solo-players"), n.flag("persist-state"));
         Values w = v.child("weather");
         Weather weather = new Weather(w.flag("clear-rain"), w.flag("clear-thunder"),
             w.choice("daytime-thunderstorm-mode", DaytimeStorm.class));

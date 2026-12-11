@@ -46,15 +46,12 @@ defaults:
       allow-opt-in: true
   night-protection:
     enabled: true
+    # Limit applies to each player on this clock.
     max-consecutive-single-sleeper-skips: 3
+    # Natural nights and skips by other players both count toward resetting a streak.
     protected-nights: 1
-    policy: ALL_PLAYERS
-    required-percentage: 75
-    required-players: 3
+    # Solo skips are free. A player already waiting still has to wait.
     exempt-solo-players: true
-    reset-counter-on:
-      natural-night: true
-      multi-player-skip: true
     persist-state: true
   weather:
     clear-rain: true
@@ -83,12 +80,10 @@ messages:
   cancelled: '<gray>Sleep cancelled in <world> <dark_gray>(<reason>)</dark_gray>.</gray>'
   complete: '<gold>Good morning, <world>!</gold>'
   weather: '<aqua>The storm in <world> has cleared.</aqua>'
-  consecutive: '<gray>Single-sleeper skips in <world>: <consecutive>/<limit>.</gray>'
-  upcoming: '<yellow>Night Protection starts the following night in <world> (<policy>).</yellow>'
-  protected: '<yellow>Night Protection is active in <world> (<policy>, <protected_nights> remaining).</yellow>'
-  protected-requirement: '<yellow>Night Protection requires <required> sleepers in <world>.</yellow>'
-  natural-required: '<yellow>The night in <world> must pass naturally.</yellow>'
-  protection-complete: '<green>Night Protection has ended in <world>.</green>'
+  consecutive: '<gray>Your single-sleeper skips in <world>: <consecutive>/<limit>.</gray>'
+  upcoming: '<yellow>You have used your skips in <world>. Wait <protected_nights> night(s), or let another player advance the night.</yellow>'
+  protected: '<yellow>You need <protected_nights> more night(s) to reset your skips in <world>. Other players can still sleep.</yellow>'
+  protection-complete: '<green>Your sleep-skip streak in <world> has reset.</green>'
   insomnia-status: '<gray>Insomnia preference: <preference>. Shared reset: <effective>.</gray>'
   insomnia-changed: '<green>Insomnia preference set to <preference>. Shared reset: <effective>.</green>'
   insomnia-forbidden: '<red>This world does not allow that insomnia preference.</red>'

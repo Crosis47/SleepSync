@@ -197,21 +197,23 @@ public final class PaperProbe extends JavaPlugin implements Listener {
 
     private void protection() {
         atNight(() -> {
-            if (initial++ == 0) {
+            if (initial++ < 3) {
                 sleep(first, firstBed);
-                await("third unprotected sunrise", 180, () -> !first.isSleeping() && world.getTime() < 8 && rate() == 1.5f, () -> later(5, this::protection));
+                await("unrestricted single-sleeper sunrise", 180, () -> !first.isSleeping() && world.getTime() < 8
+                    && rate() == 1.5f, () -> later(5, this::protection));
                 return;
             }
-            second.setStatistic(Statistic.TIME_SINCE_REST, 600);
+            check(skips(first) == 3 && skips(second) == 0, "single-sleeper skips were not tracked separately");
             sleep(first, firstBed);
             later(140, () -> {
                 check(first.isSleeping() && rate() == 1.5f && world.getTime() < 15000,
-                    "protected night was bypassed by vanilla or one sleeper");
+                    "exhausted sleeper bypassed their cooldown");
                 sleep(second, secondBed);
-                await("protected night with both sleepers", 200, () -> !first.isSleeping() && !second.isSleeping() && world.getTime() < 8 && rate() == 1.5f, () -> {
-                    check(world.getTime() < 8, "both sleepers did not complete the protected dawn");
-                    later(5, this::weather);
-                });
+                await("other player's sunrise", 200, () -> !first.isSleeping() && !second.isSleeping()
+                    && world.getTime() < 8 && rate() == 1.5f, () -> {
+                        check(skips(first) == 0 && skips(second) == 1, "other player's skip did not clear the wait");
+                        later(5, this::weather);
+                    });
             });
         });
     }
@@ -235,16 +237,20 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     }
 
     private void naturalProtection() {
-        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync protection activate " + world.getName()),
-            "protection activation command unavailable");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync protection activate " + world.getName()
+            + " " + second.getName()), "protection activation command unavailable");
+        var absentPlayer = second.getUniqueId();
+        check(skips(absentPlayer) == 3, "targeted protection did not activate");
+        second.kick(net.kyori.adventure.text.Component.text("Testing Night Protection while offline"));
         first.setStatistic(Statistic.TIME_SINCE_REST, 500);
         long nextDay = (world.getFullTime(clock) / 24000 + 1) * 24000;
         world.setFullTime(clock, nextDay + 1000);
         later(25, () -> {
-            check(protectedNights() == 1, "external time change consumed protection");
+            check(Bukkit.getPlayer(absentPlayer) == null, "cooldown player is still online");
+            check(skips(absentPlayer) == 3, "external time change consumed protection");
             world.setClockRate(clock, 200);
             world.setFullTime(clock, nextDay + 6500);
-            await("full natural protected night", 160, () -> protectedNights() == 0, () -> {
+            await("natural night replenishes an offline player", 160, () -> skips(absentPlayer) == 0, () -> {
                 check(insomnia(first) > 500, "natural night reset a player's insomnia");
                 world.setClockRate(clock, 1.5f);
                 later(5, this::instant);
@@ -252,13 +258,22 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         });
     }
 
-    private int protectedNights() {
+    private int skips(Player player) {
+        return skips(player.getUniqueId());
+    }
+
+    private int skips(java.util.UUID player) {
         var file = getDataFolder().toPath().getParent().resolve("SleepSync/state.properties");
         var state = new java.util.Properties();
         try (var input = java.nio.file.Files.newInputStream(file)) {
             state.load(input);
             String night = state.getProperty("night." + world.getUID() + "/" + clock.getKey().asString());
-            return night == null ? 0 : Integer.parseInt(night.split(",")[1]);
+            if (night == null) return 0;
+            String[] fields = night.split(",");
+            for (int i = 2; i < fields.length; i += 3) {
+                if (fields[i].equals(player.toString())) return Integer.parseInt(fields[i + 1]);
+            }
+            return 0;
         } catch (java.io.IOException error) {
             throw new java.io.UncheckedIOException(error);
         }

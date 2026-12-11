@@ -20,6 +20,21 @@ final class Messages {
         return MiniMessage.miniMessage().deserialize(settings.messages().getOrDefault(key, ""), tags.build());
     }
 
+    static void announce(Settings settings, Player player, String key, Map<String, ?> values) {
+        if (settings.messages().getOrDefault(key, "").isBlank()) return;
+        Settings.Notices channels = settings.forWorld(player.getWorld()).notices();
+        announce(player, channels, render(settings, key, values));
+    }
+
+    private static void announce(Player player, Settings.Notices channels, Component message) {
+        if (channels.chat() && permitted(player, "chat")) player.sendMessage(message);
+        if (channels.titles() && permitted(player, "title")) player.showTitle(Title.title(message, Component.empty()));
+    }
+
+    private static boolean permitted(Player player, String channel) {
+        return player.hasPermission("sleepsync.notify") && player.hasPermission("sleepsync.notify." + channel);
+    }
+
     static String decimal(double value) {
         return String.format(Locale.ROOT, "%.1f", value);
     }
@@ -41,19 +56,12 @@ final class Messages {
                 }
             }
             for (Player player : world.getPlayers()) {
-                if (!progress && channels.chat() && permitted(player, "chat")) player.sendMessage(message);
+                if (!progress) announce(player, channels, message);
                 if (progress && channels.actionBar() && permitted(player, "actionbar")) player.sendActionBar(message);
-                if (!progress && channels.titles() && permitted(player, "title")) {
-                    player.showTitle(Title.title(message, Component.empty()));
-                }
                 if (progress && bar != null && permitted(player, "bossbar") && viewers.add(player.getUniqueId())) {
                     player.showBossBar(bar);
                 }
             }
-        }
-
-        private static boolean permitted(Player player, String channel) {
-            return player.hasPermission("sleepsync.notify") && player.hasPermission("sleepsync.notify." + channel);
         }
 
         void remove(Player player, UUID id) {

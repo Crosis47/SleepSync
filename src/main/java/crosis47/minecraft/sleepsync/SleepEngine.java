@@ -90,7 +90,6 @@ final class SleepEngine implements Listener {
         private final Map<UUID, RestWorld> worlds = new LinkedHashMap<>();
         private NightState night;
         private Settings.Protection protection;
-        private List<Settings.Protection> policies = List.of();
         private int enabledWorlds;
         private Session session;
         private boolean queued;
@@ -101,7 +100,6 @@ final class SleepEngine implements Listener {
         private float lastRate;
         private boolean lastAdvancing;
         private int lastTick;
-        private long announcedNight = -1;
 
         Domain(String key, WorldClock clock, NightState night) {
             this.key = key;
@@ -122,16 +120,23 @@ final class SleepEngine implements Listener {
         }
     }
 
-    private record Population(int eligible, int sleeping, Set<UUID> rested) {}
-    private record Conditions(Population local, Population clock, int ordinary, int required,
-                              boolean solo, boolean protection, boolean met, boolean rested) {}
+    private record Population(int eligible, int present, int sleeping, Set<UUID> rested) {}
+    private record Conditions(Population local, int required, boolean solo) {
+        boolean met() {
+            return local.sleeping() >= required;
+        }
+
+        boolean rested() {
+            return local.rested().size() >= required;
+        }
+    }
 
     private static final class Session {
         private final RestWorld source;
         private final long night;
         private final boolean weather;
         private final int began;
-        private final Set<UUID> participants = new HashSet<>();
+        private Set<UUID> qualifiedSleepers = Set.of();
         private final Map<UUID, Integer> dawnBeds = new HashMap<>();
         private final Messages.Delivery delivery = new Messages.Delivery();
         private Conditions conditions;
@@ -192,7 +197,6 @@ final class SleepEngine implements Listener {
             for (RestWorld world : domain.worlds.values()) world.rules = settings.forWorld(world.world);
             updateDomainRules(domain);
             updateNight(domain, domain.night);
-            domain.announcedNight = -1;
             domain.suppressed = false;
             queue(domain);
         }
@@ -242,39 +246,28 @@ final class SleepEngine implements Listener {
     private void updateDomainRules(Domain domain) {
         var managed = domain.worlds.values().stream().filter(RestWorld::enabled).toList();
         domain.enabledWorlds = managed.size();
-        domain.policies = managed.stream().map(world -> world.rules.protection())
-            .filter(Settings.Protection::enabled).distinct().toList();
         Settings.Protection base = domain.representative().rules.protection();
         if (!shared) {
             domain.protection = base;
             return;
         }
 
-        // Every applicable policy is enforced on the shared clock, regardless of the source world.
+        // Players on the same clock use the lowest skip limit and longest wait.
         int limit = Integer.MAX_VALUE;
         int nights = 1;
         boolean solo = true;
-        boolean naturalReset = true;
-        boolean multiReset = true;
         boolean persist = false;
-        for (Settings.Protection rules : domain.policies) {
+        for (RestWorld world : managed) {
+            Settings.Protection rules = world.rules.protection();
+            if (!rules.enabled()) continue;
             limit = Math.min(limit, rules.limit());
             nights = Math.max(nights, rules.nights());
             solo &= rules.soloExempt();
-            naturalReset &= rules.resetNatural();
-            multiReset &= rules.resetMulti();
             persist |= rules.persist();
         }
-        Settings.Protection first = domain.policies.isEmpty() ? base : domain.policies.getFirst();
-        domain.protection = new Settings.Protection(!domain.policies.isEmpty(),
-            limit == Integer.MAX_VALUE ? base.limit() : limit, nights, first.policy(), first.percent(), first.players(),
-            solo, naturalReset, multiReset, domain.policies.isEmpty() ? base.persist() : persist);
-    }
-
-    private String protectionPolicies(Domain domain) {
-        if (domain.policies.isEmpty()) return domain.protection.policy().name();
-        return domain.policies.stream().map(rules -> rules.policy().name()).distinct()
-            .collect(java.util.stream.Collectors.joining(" + "));
+        domain.protection = limit == Integer.MAX_VALUE
+            ? new Settings.Protection(false, base.limit(), base.nights(), base.soloExempt(), base.persist())
+            : new Settings.Protection(true, limit, nights, solo, persist);
     }
 
     private void queue(Domain domain) {
@@ -303,15 +296,18 @@ final class SleepEngine implements Listener {
                 exclusions.permission() && player.hasPermission("sleepsync.sleep.exempt"));
     }
 
-    private Population population(RestWorld world) {
+    private Population population(RestWorld world, boolean nightSkip) {
+        int present = 0;
         int eligible = 0;
         int sleeping = 0;
         Set<UUID> rested = new HashSet<>();
         int now = Bukkit.getCurrentTick();
         for (Player player : world.world.getPlayers()) {
             if (!eligible(player, world)) continue;
-            eligible++;
+            present++;
             UUID id = player.getUniqueId();
+            if (nightSkip && world.domain.night.streak(id).waiting(world.domain.protection)) continue;
+            eligible++;
             Session session = world.domain.session;
             Integer entered = player.isSleeping() ? world.beds.get(id)
                 : session == null ? null : session.dawnBeds.get(id);
@@ -319,42 +315,20 @@ final class SleepEngine implements Listener {
             sleeping++;
             if (now - entered >= world.rules.sleep().participation()) rested.add(id);
         }
-        return new Population(eligible, sleeping, rested);
+        return new Population(eligible, present, sleeping, rested);
     }
 
-    private Map<RestWorld, Population> populations(Domain domain) {
+    private Map<RestWorld, Population> populations(Domain domain, boolean nightSkip) {
         Map<RestWorld, Population> result = new LinkedHashMap<>();
-        for (RestWorld world : domain.worlds.values()) if (world.enabled()) result.put(world, population(world));
+        for (RestWorld world : domain.worlds.values()) {
+            if (world.enabled()) result.put(world, population(world, nightSkip));
+        }
         return result;
     }
 
-    private static Population total(Map<RestWorld, Population> populations) {
-        if (populations.size() == 1) return populations.values().iterator().next();
-        int eligible = 0;
-        int sleepers = 0;
-        Set<UUID> rested = new HashSet<>();
-        for (Population population : populations.values()) {
-            eligible += population.eligible();
-            sleepers += population.sleeping();
-            rested.addAll(population.rested());
-        }
-        return new Population(eligible, sleepers, rested);
-    }
-
-    private Conditions conditions(RestWorld world, Population local, Population total, long night, boolean weather) {
-        Settings.Protection protection = world.domain.protection;
-        boolean solo = protection.soloExempt() && total.eligible() <= 1;
-        boolean active = !weather && protection.enabled() && !solo && world.domain.night.active(night);
-        int ordinary = world.rules.sleep().threshold().required(local.eligible());
-        int required = ordinary;
-        if (active) {
-            for (Settings.Protection rules : world.domain.policies) {
-                required = rules.required(required, total.eligible());
-            }
-        }
-        boolean met = local.sleeping() >= ordinary && (!active || total.sleeping() >= required);
-        boolean rested = local.rested().size() >= ordinary && (!active || total.rested().size() >= required);
-        return new Conditions(local, total, ordinary, required, solo, active, met, rested);
+    private Conditions conditions(RestWorld world, Population local, int present) {
+        boolean solo = world.domain.protection.soloExempt() && present <= 1;
+        return new Conditions(local, world.rules.sleep().threshold().required(local.eligible()), solo);
     }
 
     private void refresh(Domain domain) {
@@ -371,39 +345,38 @@ final class SleepEngine implements Listener {
         if (!beds) domain.suppressed = false;
         Session session = domain.session;
         if (session == null && (!beds || domain.suppressed)) return;
-        var populations = populations(domain);
-        Population total = total(populations);
+        long time = domain.representative().world.getFullTime(domain.clock);
+        boolean isNight = session == null ? WarpPlan.night(time) : !session.weather;
+        var populations = populations(domain, isNight);
+        int present = populations.values().stream().mapToInt(Population::present).sum();
         if (session != null) {
             Population local = populations.get(session.source);
             if (local == null) {
                 finish(session, "world disabled");
                 return;
             }
-            session.conditions = conditions(session.source, local, total, session.night, session.weather);
-            if (session.conditions.protection() && session.conditions.required() == Integer.MAX_VALUE
-                || !session.conditions.met() && (session.source.rules.sleep().cancel() || session.conditions.protection())) {
+            session.conditions = conditions(session.source, local, present);
+            if (!session.conditions.met() && session.source.rules.sleep().cancel()) {
                 finish(session, "sleep requirement changed");
                 return;
             }
-            session.participants.addAll(total.rested());
+            if (session.conditions.rested()) session.qualifiedSleepers = local.rested();
             adjustWarp(session);
             return;
         }
 
-        long time = domain.representative().world.getFullTime(domain.clock);
         for (var entry : populations.entrySet()) {
             RestWorld world = entry.getKey();
             Population local = entry.getValue();
             if (local.sleeping() == 0) continue;
-            boolean isNight = WarpPlan.night(time);
             boolean weather = !isNight && world.world.isThundering() && !world.daytimeVanilla();
             if (!isNight && !weather) continue;
-            Conditions conditions = conditions(world, local, total, WarpPlan.day(time), weather);
+            Conditions conditions = conditions(world, local, present);
             reportParticipation(world, conditions);
             if (!conditions.met() || !canStart(world, weather)) continue;
             Session next = new Session(world, time, weather, conditions);
             domain.session = next;
-            next.participants.addAll(total.rested());
+            if (conditions.rested()) next.qualifiedSleepers = local.rested();
             next.originalRate = world.world.getClockRate(domain.clock);
             next.writtenRate = next.originalRate;
             next.task = Bukkit.getScheduler().runTaskTimer(plugin, () -> tickSafely(next), 1, 1);
@@ -472,20 +445,20 @@ final class SleepEngine implements Listener {
 
         int remaining = local.rules.sleep().warmup() - (tick - s.began);
         if (remaining > 0 || !s.conditions.rested()
-            && (s.participants.isEmpty() || local.rules.sleep().cancel() || s.conditions.protection())) {
+            && (s.qualifiedSleepers.isEmpty() || local.rules.sleep().cancel())) {
             if (tick - s.lastNotice >= 20) {
                 s.lastNotice = tick;
                 int warmup = local.rules.sleep().warmup();
                 show(s, "warmup", Math.max(remaining, 0), warmup == 0 ? 0 : 1 - (double) remaining / warmup, true, null);
             }
             if (remaining <= 0 && tick - s.began > local.rules.sleep().warmup() + 20
-                && !domain.hadBeds && s.participants.isEmpty()) finish(s, "no qualifying sleepers");
+                && !domain.hadBeds && s.qualifiedSleepers.isEmpty()) finish(s, "no qualifying sleepers");
             return;
         }
         // Recheck the committed player state just before granting any benefit or acquiring the clock.
         refresh(domain);
         if (domain.session != s || !s.conditions.rested()
-            && (s.participants.isEmpty() || local.rules.sleep().cancel() || s.conditions.protection())) return;
+            && (s.qualifiedSleepers.isEmpty() || local.rules.sleep().cancel())) return;
         if (s.weather) {
             finish(s, null);
             return;
@@ -512,7 +485,7 @@ final class SleepEngine implements Listener {
         }
         refresh(domain);
         if (domain.session != s || !s.conditions.rested()
-            && (s.participants.isEmpty() || local.rules.sleep().cancel() || s.conditions.protection())) return;
+            && (s.qualifiedSleepers.isEmpty() || local.rules.sleep().cancel())) return;
         state.flush();
         if (local.rules.warp().mode() == Settings.Mode.INSTANT) {
             boolean success = advanceOnce(s);
@@ -564,7 +537,7 @@ final class SleepEngine implements Listener {
         if (time == s.target) {
             refresh(s.source.domain);
             if (s.source.domain.session == s) {
-                finish(s, s.conditions.protection() && !s.conditions.rested() ? "protected requirement not met" : null);
+                finish(s, null);
             }
             return;
         }
@@ -573,8 +546,7 @@ final class SleepEngine implements Listener {
         if (s.step >= s.plan.ticks() && s.target - time <= s.source.rules.warp().correction()) {
             refresh(s.source.domain);
             if (s.source.domain.session == s) {
-                if (s.conditions.protection() && !s.conditions.rested()) finish(s, "protected requirement not met");
-                else finish(s, advanceOnce(s) ? null : "clock adjustment was declined");
+                finish(s, advanceOnce(s) ? null : "clock adjustment was declined");
             }
             return;
         }
@@ -671,9 +643,10 @@ final class SleepEngine implements Listener {
         if (!s.weather) {
             NightState before = domain.night;
             Settings.Protection rules = domain.protection;
-            if (rules.enabled()) updateNight(domain, before.skip(s.night, s.participants.size(),
-                s.conditions.solo(), s.conditions.protection(), rules));
-            announceUpdate(s.source, before, domain.night);
+            if (rules.enabled()) {
+                updateNight(domain, before.skip(s.night, s.qualifiedSleepers, s.conditions.solo(), rules));
+                announceProtection(domain, before);
+            }
             clearWeather(s);
         }
         grantBenefits(s);
@@ -755,19 +728,12 @@ final class SleepEngine implements Listener {
         domain.lastRate = rate;
         domain.lastTick = tick;
         domain.lastAdvancing = advancing;
-        if (rules.enabled() && WarpPlan.night(time) && domain.night.active(night) && domain.announcedNight != night) {
-            domain.announcedNight = night;
-            for (RestWorld local : domain.worlds.values()) if (local.enabled()) notice(local, "protected", null, null);
-        }
     }
 
     private void finishNatural(Domain domain, long completed, Settings.Protection rules) {
         NightState before = domain.night;
-        boolean solo = rules.soloExempt() && total(populations(domain)).eligible() <= 1;
-        updateNight(domain, before.finishNaturally(completed, solo, rules));
-        if (before.remaining() > 0 && domain.night.remaining() == 0) {
-            for (RestWorld local : domain.worlds.values()) if (local.enabled()) notice(local, "protection-complete", null, null);
-        }
+        updateNight(domain, before.finishNaturally(completed, rules));
+        announceProtection(domain, before);
     }
 
     private void updateNight(Domain domain, NightState updated) {
@@ -787,19 +753,38 @@ final class SleepEngine implements Listener {
         plugin.getLogger().log(Level.SEVERE, "SleepSync state could not be saved. The server will retry.", error);
     }
 
-    private void announceUpdate(RestWorld local, NightState before, NightState after) {
-        if (after.streak() > before.streak()) notice(local, "consecutive", null, null);
-        if (before.remaining() == 0 && after.remaining() > 0) notice(local, "upcoming", null, null);
-        if (before.remaining() > 0 && after.remaining() == 0) notice(local, "protection-complete", null, null);
+    private void announceProtection(Domain domain, NightState before) {
+        if (before.equals(domain.night)) return;
+        Settings.Protection rules = domain.protection;
+        for (UUID id : before.players().keySet()) {
+            if (before.streak(id).waiting(rules) && !domain.night.streak(id).waiting(rules)) {
+                protectionNotice(domain, id, "protection-complete");
+            }
+        }
+        domain.night.players().forEach((id, streak) -> {
+            if (streak.skips() > before.streak(id).skips()) protectionNotice(domain, id, "consecutive");
+            if (streak.waiting(rules) && !before.streak(id).waiting(rules)) protectionNotice(domain, id, "upcoming");
+        });
+    }
+
+    private void protectionNotice(Domain domain, UUID id, String key) {
+        Player player = Bukkit.getPlayer(id);
+        if (player == null) return;
+        RestWorld local = domain.worlds.get(player.getWorld().getUID());
+        if (local == null || !local.enabled()) return;
+        NightState.Streak streak = domain.night.streak(id);
+        Map<String, Object> values = values(local, null, 0, 0, player.getName());
+        values.put("consecutive", streak.skips());
+        values.put("protected_nights", streak.waiting(domain.protection) ? streak.nightsRemaining(domain.protection) : 0);
+        Messages.announce(settings, player, key, values);
     }
 
     private void reportParticipation(RestWorld local, Conditions c) {
-        int sleepers = c.protection() ? c.clock().sleeping() : c.local().sleeping();
+        int sleepers = c.local().sleeping();
         if (sleepers == local.lastSleepers && c.required() == local.lastRequired) return;
         local.lastSleepers = sleepers;
         local.lastRequired = c.required();
-        if (c.required() == Integer.MAX_VALUE) notice(local, "natural-required", c, null);
-        else notice(local, c.protection() ? "protected-requirement" : "participation", c, null);
+        notice(local, "participation", c, null);
     }
 
     private void notice(RestWorld local, String key, Conditions c, String player) {
@@ -818,48 +803,50 @@ final class SleepEngine implements Listener {
         Map<String, Object> values = new HashMap<>();
         values.put("world", local.world.getName());
         values.put("player", player == null ? local.lastPlayer : player);
-        values.put("sleepers", c == null ? 0 : c.protection() ? c.clock().sleeping() : c.local().sleeping());
-        values.put("required", c == null ? 0 : requiredText(c.required()));
-        values.put("eligible", c == null ? 0 : c.protection() ? c.clock().eligible() : c.local().eligible());
+        values.put("sleepers", c == null ? 0 : c.local().sleeping());
+        values.put("required", c == null ? 0 : c.required());
+        values.put("eligible", c == null ? 0 : c.local().eligible());
         values.put("remaining", Messages.decimal(remaining / 20.0));
         values.put("progress", Math.round(Math.clamp(fraction, 0, 1) * 100));
         values.put("rate", Messages.decimal(local.world.getClockRate(domain.clock)));
-        values.put("consecutive", domain.night.streak());
+        values.put("consecutive", 0);
         values.put("limit", protection.limit());
-        values.put("policy", protectionPolicies(domain));
-        values.put("protected_nights", domain.night.remaining());
+        values.put("policy", "per-player cooldown");
+        values.put("protected_nights", 0);
         return values;
     }
 
-    private static String requiredText(int required) {
-        return required == Integer.MAX_VALUE ? "natural night" : Integer.toString(required);
-    }
-
-    List<String> status(World world, boolean protectionOnly) {
+    List<String> status(World world, boolean protectionOnly, UUID player) {
         RestWorld local = worlds.get(world.getUID());
         if (local == null) return List.of(world.getName() + " has no supported sleep clock.");
         Domain domain = local.domain;
         Settings.Protection rules = domain.protection;
         long time = world.getFullTime(domain.clock);
-        long night = WarpPlan.day(time);
-        var populations = populations(domain);
-        var c = conditions(local, populations.getOrDefault(local, new Population(0, 0, Set.of())),
-            total(populations), night, !WarpPlan.night(time));
+        Population population = local.enabled() ? population(local, WarpPlan.night(time))
+            : new Population(0, 0, 0, Set.of());
+        int required = local.rules.sleep().threshold().required(population.eligible());
         Session s = domain.session;
-        String protection = "Night Protection " + (!rules.enabled() ? "disabled" : c.protection() ? "active"
-            : domain.night.remaining() > 0 ? c.solo() ? "held by solo exemption" : "pending" : "inactive")
-            + " · " + protectionPolicies(domain) + " · " + domain.night.streak() + "/" + rules.limit() + " single-sleeper skips"
-            + " · " + domain.night.remaining() + " nights remaining";
-        if (protectionOnly) return List.of(world.getName(), protection,
-            c.protection() ? "Protected requirement " + requiredText(c.required())
-                : "Ordinary requirement " + c.ordinary() + " while protection is inactive");
+        String protection = "Night Protection disabled";
+        if (rules.enabled()) {
+            if (player == null) {
+                long waiting = domain.night.players().values().stream().filter(streak -> streak.waiting(rules)).count();
+                protection = "Night Protection · " + waiting + " player(s) waiting · "
+                    + rules.limit() + " skips, " + rules.nights() + " night(s) to reset";
+            } else {
+                NightState.Streak streak = domain.night.streak(player);
+                protection = "Night Protection · " + streak.skips() + "/" + rules.limit() + " single-sleeper skips"
+                    + (streak.skips() > 0 ? " · " + streak.nightsRemaining(rules) + " night(s) until reset" : "")
+                    + (streak.waiting(rules) ? " · waiting" : "");
+            }
+        }
+        if (protectionOnly) return List.of(world.getName(), protection, "Sleep requirement " + required);
         String session = s == null ? "idle" : s.source.world.getName() + " "
             + (s.plan == null ? "warming up" : "warping " + Math.round((time - s.startTime) * 100.0 / (s.target - s.startTime)) + "%");
         var insomnia = local.rules.insomnia();
         return List.of(world.getName() + " · " + (!local.enabled() ? "disabled" : domain.blocked()
             ? "blocked by a disabled world on this clock" : session),
-            "Sleep " + c.local().sleeping() + "/" + c.ordinary() + " · " + c.local().eligible() + " eligible · " + local.rules.warp().mode()
-                + (c.protection() ? " · protected requirement " + requiredText(c.required()) : ""),
+            "Sleep " + population.sleeping() + "/" + required + " · " + population.eligible() + " eligible · "
+                + local.rules.warp().mode(),
             (shared ? "Shared" : "World") + " clock " + domain.clock.getKey() + " · "
                 + Messages.decimal(world.getClockRate(domain.clock)) + "x"
                 + (advancing(local) ? "" : " · paused or daylight disabled"),
@@ -883,24 +870,17 @@ final class SleepEngine implements Listener {
         return true;
     }
 
-    boolean protectionAction(World world, String action) {
+    boolean protectionAction(World world, String action, UUID player) {
         RestWorld local = worlds.get(world.getUID());
         if (local == null || !local.enabled()) return false;
         Domain domain = local.domain;
         Settings.Protection rules = domain.protection;
         if (action.equals("activate") && !rules.enabled()) return false;
-        long time = world.getFullTime(domain.clock);
         NightState previous = domain.night;
-        NightState after = switch (action) {
-            case "reset" -> NightState.EMPTY;
-            case "activate" -> previous.activate(WarpPlan.day(time), rules.nights());
-            case "deactivate" -> previous.deactivate();
-            default -> throw new IllegalArgumentException(action);
-        };
+        NightState after = action.equals("activate") ? previous.activate(player, rules) : previous.reset(player);
         if (domain.session != null) finish(domain.session, "Night Protection changed");
         updateNight(domain, after);
-        domain.announcedNight = -1;
-        if (after.remaining() == 0) announceUpdate(local, previous, after);
+        announceProtection(domain, previous);
         queue(domain);
         return true;
     }
@@ -993,6 +973,8 @@ final class SleepEngine implements Listener {
             local.beds.put(player.getUniqueId(), entered);
             local.domain.suppressed = false;
             local.lastPlayer = player.getName();
+            if (WarpPlan.night(local.world.getFullTime()) && local.domain.night.streak(player.getUniqueId())
+                .waiting(local.domain.protection)) protectionNotice(local.domain, player.getUniqueId(), "protected");
             refresh(local.domain);
         });
     }
@@ -1025,8 +1007,6 @@ final class SleepEngine implements Listener {
         Integer entered = local.beds.remove(id);
         Session s = local.domain.session;
         if (s != null) {
-            if (entered != null && eligible(player, local)
-                && Bukkit.getCurrentTick() - entered >= local.rules.sleep().participation()) s.participants.add(id);
             if (!leavingBed) {
                 s.dawnBeds.remove(id);
                 s.delivery.remove(player, id);
