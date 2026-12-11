@@ -23,6 +23,7 @@ class SettingsTest {
         assertEquals(Settings.Mode.TIME_WARP, world.warp().mode());
         assertEquals(Settings.ResetAudience.ALL_WORLD_PLAYERS, world.insomnia().audience());
         assertEquals(3, world.protection().limit());
+        assertEquals(1, world.protection().cooldownNights());
     }
 
     @Test
@@ -57,6 +58,27 @@ class SettingsTest {
     }
 
     @Test
+    void cooldownNightsSupportsLegacyKeysAndWorldInheritance() throws Exception {
+        var legacy = settings("defaults: {night-protection: {protected-nights: 4}}");
+        assertEquals(4, legacy.defaults().protection().cooldownNights());
+
+        var mixed = settings("""
+            defaults:
+              night-protection:
+                cooldown-nights: 2
+                protected-nights: 9
+            worlds:
+              legacy: {night-protection: {protected-nights: 3}}
+              both: {night-protection: {cooldown-nights: 5, protected-nights: 8}}
+              inherited: {night-protection: {enabled: false}}
+            """);
+        assertEquals(2, mixed.defaults().protection().cooldownNights());
+        assertEquals(3, mixed.worlds().get("legacy").protection().cooldownNights());
+        assertEquals(5, mixed.worlds().get("both").protection().cooldownNights());
+        assertEquals(2, mixed.worlds().get("inherited").protection().cooldownNights());
+    }
+
+    @Test
     void fractionalValuesAndConfigurationErrorsAreValidated() throws Exception {
         assertEquals(51, settings("defaults: {time-warp: {duration-seconds: 2.52}}").defaults().warp().duration());
         for (String invalid : new String[] {
@@ -68,7 +90,9 @@ class SettingsTest {
             "defaults: {time-warp: {duration-seconds: 0}}",
             "defaults: {time-warp: {easing: {acceleration-percent: 61, deceleration-percent: 40}}}",
             "defaults: {time-warp: {dynamic: {minimum-duration-seconds: 3.04, maximum-duration-seconds: 3.02}}}",
-            "defaults: {phantoms: {player-preferences: {default: DEFAULT}}}", "worlds: {bad: false}"
+            "defaults: {phantoms: {player-preferences: {default: DEFAULT}}}", "worlds: {bad: false}",
+            "defaults: {night-protection: {cooldown-nights: 0}}",
+            "worlds: {legacy: {night-protection: {protected-nights: 1.5}}}"
         }) assertThrows(IllegalArgumentException.class, () -> settings(invalid), invalid);
     }
 

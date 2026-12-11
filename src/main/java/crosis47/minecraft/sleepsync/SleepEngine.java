@@ -254,20 +254,20 @@ final class SleepEngine implements Listener {
 
         // Players on the same clock use the lowest skip limit and longest wait.
         int limit = Integer.MAX_VALUE;
-        int nights = 1;
+        int cooldownNights = 1;
         boolean solo = true;
         boolean persist = false;
         for (RestWorld world : managed) {
             Settings.Protection rules = world.rules.protection();
             if (!rules.enabled()) continue;
             limit = Math.min(limit, rules.limit());
-            nights = Math.max(nights, rules.nights());
+            cooldownNights = Math.max(cooldownNights, rules.cooldownNights());
             solo &= rules.soloExempt();
             persist |= rules.persist();
         }
         domain.protection = limit == Integer.MAX_VALUE
-            ? new Settings.Protection(false, base.limit(), base.nights(), base.soloExempt(), base.persist())
-            : new Settings.Protection(true, limit, nights, solo, persist);
+            ? new Settings.Protection(false, base.limit(), base.cooldownNights(), base.soloExempt(), base.persist())
+            : new Settings.Protection(true, limit, cooldownNights, solo, persist);
     }
 
     private void queue(Domain domain) {
@@ -775,7 +775,9 @@ final class SleepEngine implements Listener {
         NightState.Streak streak = domain.night.streak(id);
         Map<String, Object> values = values(local, null, 0, 0, player.getName());
         values.put("consecutive", streak.skips());
-        values.put("protected_nights", streak.waiting(domain.protection) ? streak.nightsRemaining(domain.protection) : 0);
+        int remaining = streak.waiting(domain.protection) ? streak.nightsRemaining(domain.protection) : 0;
+        values.put("cooldown_nights", remaining);
+        values.put("protected_nights", remaining);
         Messages.announce(settings, player, key, values);
     }
 
@@ -812,6 +814,7 @@ final class SleepEngine implements Listener {
         values.put("consecutive", 0);
         values.put("limit", protection.limit());
         values.put("policy", "per-player cooldown");
+        values.put("cooldown_nights", 0);
         values.put("protected_nights", 0);
         return values;
     }
@@ -831,7 +834,7 @@ final class SleepEngine implements Listener {
             if (player == null) {
                 long waiting = domain.night.players().values().stream().filter(streak -> streak.waiting(rules)).count();
                 protection = "Night Protection · " + waiting + " player(s) waiting · "
-                    + rules.limit() + " skips, " + rules.nights() + " night(s) to reset";
+                    + rules.limit() + " skips, " + rules.cooldownNights() + " night(s) to reset";
             } else {
                 NightState.Streak streak = domain.night.streak(player);
                 protection = "Night Protection · " + streak.skips() + "/" + rules.limit() + " single-sleeper skips"

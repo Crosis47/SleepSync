@@ -16,7 +16,7 @@ record NightState(Map<UUID, NightState.Streak> players, long natural, long resol
         }
 
         int nightsRemaining(Settings.Protection rules) {
-            return Math.max(0, rules.nights() - nightsSinceSkip);
+            return Math.max(0, rules.cooldownNights() - nightsSinceSkip);
         }
     }
 
@@ -50,7 +50,7 @@ record NightState(Map<UUID, NightState.Streak> players, long natural, long resol
     private NightState complete(long night, UUID soleSleeper, boolean charge, Settings.Protection rules) {
         Map<UUID, Streak> updated = new HashMap<>();
         players.forEach((player, streak) -> {
-            if (!player.equals(soleSleeper) && streak.nightsSinceSkip() < rules.nights() - 1) {
+            if (!player.equals(soleSleeper) && streak.nightsSinceSkip() < rules.cooldownNights() - 1) {
                 updated.put(player, new Streak(streak.skips(), streak.nightsSinceSkip() + 1));
             }
         });

@@ -1,78 +1,133 @@
+# SleepSync server settings. Apply edits with /sleepsync reload.
+# A successful reload cancels any sleep session already in progress.
 config-version: 1
 
+# These settings apply to each supported Overworld unless overridden under worlds.
 defaults:
   enabled: true
+
   sleep:
     requirement:
+      # COUNT uses players. PERCENTAGE rounds up. ALL needs every eligible player.
       mode: COUNT
       players: 1
       percentage: 50
+    # Countdown after the sleep requirement is met. Use 0 to skip the countdown.
     warmup-seconds: 3
-    # Minimum uninterrupted time in bed to count toward Night Protection.
+    # Minimum uninterrupted time in bed to qualify. It can overlap the countdown.
     participation-seconds: 1
+    # Destination on the next day in clock ticks. 0 is vanilla wake-up time.
+    # 1000 is early morning and 6000 is noon.
     morning-time: 0
+    # If false, a session can continue after enough sleepers have already qualified.
     cancel-when-requirements-not-met: true
+
+  # Each enabled exclusion removes those players from the sleep count and eligible total.
   exclusions:
     afk: true
     creative: true
     spectator: true
+    # Excludes holders of sleepsync.sleep.exempt.
     permission: true
+
   time-warp:
+    # TIME_WARP speeds up the world clock. INSTANT jumps to morning after the countdown.
     mode: TIME_WARP
+    # Target duration after the countdown. A low clock-rate cap or low TPS can extend it.
     duration-seconds: 5.0
+    # Maximum clock ticks per server tick. The normal clock rate is 1.0.
     maximum-clock-rate: 250.0
-    # Optional final forward adjustment, in clock ticks. Zero uses the native clock only.
+    # Maximum forward jump at the end of the planned warp, from 0 to 5 clock ticks.
+    # At 0, the native clock carries the warp to the exact morning target.
     final-correction-ticks: 0
     easing:
+      # Gradually speed up and slow down the clock.
       enabled: true
+      # SMOOTHSTEP softens each ramp. LINEAR changes the rate evenly through each ramp.
       curve: SMOOTHSTEP
+      # Shares of the warp duration. The two percentages must total 100 or less.
+      # The remaining portion runs at a steady rate.
       acceleration-percent: 20
       deceleration-percent: 20
+      # Server ticks between rate changes. 1 allows finer changes and more client updates.
+      # The world clock itself advances every server tick.
       update-interval-ticks: 4
     dynamic:
+      # Use the fraction of eligible players sleeping to set the target duration.
       enabled: false
+      # Full participation uses the minimum. Lower participation approaches the maximum.
       minimum-duration-seconds: 2.0
       maximum-duration-seconds: 8.0
+      # Let increased participation shorten a warp that's already underway.
       adjust-during-warp: true
+    # These switches apply to INSTANT. TIME_WARP always requires a running clock.
     respect-paused-clocks: true
     respect-disabled-daylight-cycle: true
+
   phantoms:
+    # Successful sleep can reset other players' phantom insomnia timer.
     reset-insomnia: true
+    # ALL_WORLD_PLAYERS includes AFK and excluded players in the initiating world.
+    # Other options are ELIGIBLE_WORLD_PLAYERS, SLEEPING_PLAYERS and NONE.
     reset-audience: ALL_WORLD_PLAYERS
     player-preferences:
+      # Allow personal choices via /sleepsync insomnia. The reset audience still applies.
       enabled: true
+      # ENABLED or DISABLED for players who use the server default.
       default: ENABLED
+      # Allow /sleepsync insomnia off or on, respectively. Personal beds keep their vanilla effect.
       allow-opt-out: true
       allow-opt-in: true
+
   night-protection:
+    # Limit how often the same player can skip a night as the sole qualifying sleeper.
     enabled: true
-    # Limit applies to each player on this clock.
     max-consecutive-single-sleeper-skips: 3
-    # Natural nights and skips by other players both count toward resetting a streak.
-    protected-nights: 1
-    # Solo skips are free. A player already waiting still has to wait.
+    # Completed nights since a player's last single-sleeper skip reset their streak.
+    # Natural nights and skips by other players count, including while the player is offline.
+    # A player on cooldown is excluded from night-skip eligibility. Others can still skip.
+    # Older configs can still use the protected-nights key.
+    cooldown-nights: 1
+    # With only one eligible player present, skips are free unless that player is already on cooldown.
     exempt-solo-players: true
+    # Save streaks and cooldown progress across server restarts.
     persist-state: true
+
   weather:
+    # Clear rain and thunder after successful sleep when weather progression is enabled.
     clear-rain: true
     clear-thunder: true
+    # CLEAR_WEATHER keeps the clock running normally during daytime thunderstorm sleep.
+    # VANILLA leaves that case to Minecraft.
     daytime-thunderstorm-mode: CLEAR_WEATHER
+
   notifications:
+    # Chat and titles show announcements. Action bars and boss bars show progress.
     chat: true
     action-bar: true
     boss-bar: false
     titles: false
 
+# Global AFK settings. Only worlds with exclusions.afk enabled use these.
 afk:
-  # AUTO and PAPER use Paper's native idle duration. OFF disables AFK detection.
+  # AUTO and PAPER use Paper's idle timer. OFF disables AFK detection.
   provider: AUTO
+  # Idle time before AFK exclusion. Sleeping players count as active.
   inactivity-seconds: 300
 
-# Keys can be loaded world names or namespaced world keys. Missing values inherit.
+# Override individual defaults by loaded world name or namespaced world key.
+# To set a two-night cooldown in survival, use this override.
+# worlds:
+#   survival:
+#     night-protection:
+#       cooldown-nights: 2
 worlds: {}
+
+# Write sleep-session diagnostics to the server log.
 debug: false
 
-# MiniMessage templates. Use an empty string to silence an event.
+# MiniMessage templates. Set a message to '' to silence it.
+# Angle-bracket placeholders are filled in for each message.
 messages:
   participation: '<gray>Sleeping in <world>: <sleepers>/<required> (<eligible> eligible).</gray>'
   warmup: '<yellow>Morning in <remaining> s <gray>(<sleepers>/<required> sleeping)</gray></yellow>'
@@ -81,8 +136,8 @@ messages:
   complete: '<gold>Good morning, <world>!</gold>'
   weather: '<aqua>The storm in <world> has cleared.</aqua>'
   consecutive: '<gray>Your single-sleeper skips in <world>: <consecutive>/<limit>.</gray>'
-  upcoming: '<yellow>You have used your skips in <world>. Wait <protected_nights> night(s), or let another player advance the night.</yellow>'
-  protected: '<yellow>You need <protected_nights> more night(s) to reset your skips in <world>. Other players can still sleep.</yellow>'
+  upcoming: '<yellow>You have used your skips in <world>. Wait <cooldown_nights> night(s), or let another player advance the night.</yellow>'
+  protected: '<yellow>You need <cooldown_nights> more night(s) to reset your skips in <world>. Other players can still sleep.</yellow>'
   protection-complete: '<green>Your sleep-skip streak in <world> has reset.</green>'
   insomnia-status: '<gray>Insomnia preference: <preference>. Shared reset: <effective>.</gray>'
   insomnia-changed: '<green>Insomnia preference set to <preference>. Shared reset: <effective>.</green>'

@@ -79,7 +79,7 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
             return audience.includes(eligible, sleeping) && enabled(preference);
         }
     }
-    record Protection(boolean enabled, int limit, int nights, boolean soloExempt, boolean persist) {}
+    record Protection(boolean enabled, int limit, int cooldownNights, boolean soloExempt, boolean persist) {}
     record Weather(boolean rain, boolean thunder, DaytimeStorm daytime) {}
     record Notices(boolean chat, boolean actionBar, boolean bossBar, boolean titles) {}
     record WorldSettings(boolean enabled, Sleep sleep, Exclusions exclusions, Warp warp, Insomnia insomnia,
@@ -158,8 +158,9 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
         Insomnia insomnia = new Insomnia(p.flag("reset-insomnia"), p.choice("reset-audience", ResetAudience.class),
             preferences.flag("enabled"), preference, preferences.flag("allow-opt-out"), preferences.flag("allow-opt-in"));
         Values n = v.child("night-protection");
+        String cooldownKey = n.keyWithAlias("cooldown-nights", "protected-nights");
         Protection protection = new Protection(n.flag("enabled"),
-            n.integer("max-consecutive-single-sleeper-skips", 1, 100000), n.integer("protected-nights", 1, 100000),
+            n.integer("max-consecutive-single-sleeper-skips", 1, 100000), n.integer(cooldownKey, 1, 100000),
             n.flag("exempt-solo-players"), n.flag("persist-state"));
         Values w = v.child("weather");
         Weather weather = new Weather(w.flag("clear-rain"), w.flag("clear-thunder"),
@@ -199,6 +200,16 @@ record Settings(WorldSettings defaults, Map<String, WorldSettings> worlds, Map<S
             ConfigurationSection section = root.getConfigurationSection(key);
             if (section == null) throw invalid(name, "a map");
             return section;
+        }
+
+        String keyWithAlias(String key, String alias) {
+            // Resolve within each layer before inheriting from the next one.
+            for (ConfigurationSection layer : new ConfigurationSection[] {overrides, defaults, fallback}) {
+                if (layer == null) continue;
+                if (layer.contains(key)) return key;
+                if (layer.contains(alias)) return alias;
+            }
+            return key;
         }
 
         Object value(String key) {
