@@ -1,8 +1,14 @@
 package crosis47.minecraft.sleepsync;
 
 import static org.junit.jupiter.api.Assertions.*;
+import crosis47.minecraft.sleepsync.StateStore.ClockSnapshot;
+import crosis47.minecraft.sleepsync.StateStore.RateWrite;
+import crosis47.minecraft.sleepsync.StateStore.Recovery;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -71,6 +77,100 @@ class StateTest {
     }
 
     @Test
+    void rewindPreservesEachStreakAndAllowsOneCompletionInTheRevisitedNight() {
+        var rules = new Settings.Protection(true, 3, 3, true, true);
+        var night = new NightState(Map.of(ALEX, new NightState.Streak(1, 1), STEVE, new NightState.Streak(3, 1)),
+            11, 10);
+        long before = 11 * 24000L + 16000;
+        assertEquals(night, night.timeChanged(before, before, null));
+        assertEquals(night.interruptNatural(), night.timeChanged(before, before + 24000, null));
+        assertEquals(night.interruptNatural(), night.timeChanged(before, 10 * 24000L + 12000, null));
+
+        long destination = 7 * 24000L + 13000;
+        NightState rewound = night.timeChanged(before, destination, Instant.EPOCH);
+        assertEquals(night.players(), rewound.players());
+        assertEquals(-1, rewound.natural());
+        assertEquals(6, rewound.resolved());
+        assertEquals(rewound, rewound.finishNaturally(7, rules));
+
+        NightState skipped = rewound.skip(7, Set.of(ALEX), false, rules);
+        assertEquals(new NightState.Streak(2, 0), skipped.streak(ALEX));
+        assertEquals(new NightState.Streak(3, 2), skipped.streak(STEVE));
+        assertEquals(skipped, skipped.timeChanged(destination + 100, destination, null));
+        assertEquals(skipped, skipped.skip(7, Set.of(ALEX), false, rules));
+        assertEquals(skipped, skipped.observeNight(7).finishNaturally(7, rules));
+
+        NightState natural = rewound.observeNight(7).finishNaturally(7, rules);
+        assertEquals(new NightState.Streak(1, 2), natural.streak(ALEX));
+        assertEquals(new NightState.Streak(3, 2), natural.streak(STEVE));
+        assertEquals(natural, natural.skip(7, Set.of(ALEX), false, rules));
+    }
+
+    @Test
+    void restartUsesTheRewindOnlyWithEvidenceOfANewerPaperSave(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        var state = new StateStore(file);
+        long destination = 6 * 24000L + 13000;
+        Instant earlier = Instant.EPOCH;
+        Instant later = earlier.plusSeconds(1);
+        var original = NightState.EMPTY.skip(8, Set.of(ALEX), false, TWO_NIGHTS);
+        var rewound = original.timeChanged(9 * 24000L, destination, earlier).observeNight(6);
+        state.night("sample", rewound);
+        NightState loaded = new StateStore(file).night("sample");
+        assertEquals(rewound, loaded);
+
+        assertEquals(original, loaded.resume(destination, earlier));
+        assertEquals(original, loaded.resume(destination, earlier.minusSeconds(1)));
+        assertEquals(original, loaded.resume(destination - 1, later));
+        assertEquals(original, loaded.resume(9 * 24000L, later));
+        assertEquals(original, loaded.resume(destination, null));
+        // An older clock alone cannot make an already credited night eligible again.
+        assertEquals(original, original.resume(destination, earlier));
+        assertEquals(original, original.skip(6, Set.of(ALEX), false, TWO_NIGHTS));
+
+        NightState resumed = loaded.resume(destination, later);
+        assertEquals(5, resumed.resolved());
+        assertEquals(original.players(), resumed.players());
+        assertEquals(resumed, resumed.finishNaturally(6, TWO_NIGHTS));
+        NightState completed = resumed.skip(6, Set.of(ALEX), false, TWO_NIGHTS);
+        state.night("sample", completed);
+        assertEquals(completed, new StateStore(file).night("sample").resume(destination, later));
+        assertEquals(2, completed.streak(ALEX).skips());
+        assertEquals(completed, completed.skip(6, Set.of(ALEX), false, TWO_NIGHTS));
+    }
+
+    @Test
+    void failedAdministrativeWriteLeavesEarlierAutomaticUpdatesPending(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        var state = new StateStore(file);
+        var original = NightState.EMPTY.skip(4, Set.of(ALEX), false, TWO_NIGHTS);
+        var pending = original.skip(5, Set.of(ALEX), false, TWO_NIGHTS);
+        var recovery = new Recovery(Set.of(new RateWrite(1.5f, 13000, 24000, 50f)));
+        state.night("sample", original);
+        state.preference(STEVE, Settings.Preference.DISABLED);
+        state.journal("other clock", recovery);
+        Path blocked = Files.createDirectory(dir.resolve("state.properties.tmp"));
+        Path child = Files.writeString(blocked.resolve("blocked"), "");
+
+        assertThrows(IOException.class, () -> state.night("sample", pending));
+        for (NightState change : java.util.List.of(pending.reset(null), pending.reset(ALEX), pending.activate(STEVE, TWO_NIGHTS))) {
+            assertThrows(IOException.class, () -> state.saveNight("sample", change));
+            assertEquals(pending, state.night("sample"));
+            assertEquals(original, new StateStore(file).night("sample"));
+        }
+
+        Files.delete(child);
+        Files.delete(blocked);
+        state.flush();
+        var reloaded = new StateStore(file);
+        assertEquals(pending, reloaded.night("sample"));
+        assertEquals(Settings.Preference.DISABLED, reloaded.preference(STEVE));
+        assertEquals(recovery, reloaded.recovery("other clock"));
+        state.saveNight("sample", pending.reset(ALEX));
+        assertEquals(pending.reset(ALEX), new StateStore(file).night("sample"));
+    }
+
+    @Test
     void atomicStateRoundTripAndPreferenceRemoval(@TempDir Path dir) throws Exception {
         Path file = dir.resolve("state.properties");
         var state = new StateStore(file);
@@ -78,7 +178,8 @@ class StateTest {
         var night = NightState.EMPTY.activate(ALEX, TWO_NIGHTS).observeNight(4).finishNaturally(4, TWO_NIGHTS);
         state.night("shared/minecraft:overworld", night);
         state.preference(STEVE, Settings.Preference.DISABLED);
-        var recovery = new StateStore.Recovery(1.5f, 1000, 2000, Set.of(150f, 75f));
+        var recovery = new Recovery(Set.of(new RateWrite(1.5f, 1000, 2000, 150f),
+            new RateWrite(2.25f, 3000, 4000, 75f)));
         state.journal("shared/minecraft:overworld", recovery);
         state = new StateStore(file);
         assertEquals(night, state.night("shared/minecraft:overworld"));
@@ -102,19 +203,70 @@ class StateTest {
         assertFalse(state.night("sample").tracked());
         assertEquals(11, state.night("sample").resolved());
         assertEquals(Settings.Preference.DISABLED, state.preference(ALEX));
-        assertTrue(state.recovery("sample").owns(15000, 100));
+        assertEquals(Set.of(1.5f), state.recovery("sample").originals(new ClockSnapshot(15000, 100)));
         state.flush();
-        assertTrue(Files.readString(file).contains("version=2"));
+        assertTrue(Files.readString(file).contains("version=3"));
         assertEquals(state.night("sample"), new StateStore(file).night("sample"));
     }
 
     @Test
-    void recoveryRequiresAnOwnedRateAndTime() {
-        var recovery = new StateStore.Recovery(1.5f, 13000, 24000, Set.of(50f, 75f)).writing(123f);
-        assertTrue(recovery.owns(16000, 50));
-        assertTrue(recovery.owns(16000, 123));
-        assertFalse(recovery.owns(16000, 10));
-        assertFalse(recovery.owns(16000, 1.5f));
-        assertFalse(recovery.owns(25000, 75));
+    void readsVersionTwoWithoutLosingPersonalStateOrClockRecovery(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        Files.writeString(file, """
+            version=2
+            night.sample=12,11,%s,2,1
+            insomnia.%s=DISABLED
+            clock.sample=1.5,13000,24000,50.0,75.0,1.5
+            """.formatted(ALEX, STEVE));
+        var state = new StateStore(file);
+        assertEquals(2, state.night("sample").streak(ALEX).skips());
+        assertEquals(Settings.Preference.DISABLED, state.preference(STEVE));
+        assertEquals(Set.of(1.5f), state.recovery("sample").originals(new ClockSnapshot(16000, 75)));
+        assertTrue(state.recovery("sample").originals(new ClockSnapshot(16000, 1.5f)).isEmpty());
+        state.flush();
+        assertEquals(state.recovery("sample"), new StateStore(file).recovery("sample"));
+    }
+
+    @Test
+    void oneRateCanHaveDifferentOriginalsInDifferentTimeWindows() {
+        var recovery = new Recovery(Set.of(new RateWrite(1.5f, 13000, 24000, 50f)))
+            .writing(new RateWrite(2.25f, 37000, 48000, 50f))
+            .writing(new RateWrite(2.25f, 39000, 48000, 75f));
+        assertEquals(Set.of(1.5f), recovery.originals(new ClockSnapshot(16000, 50)));
+        assertEquals(Set.of(2.25f), recovery.originals(new ClockSnapshot(38000, 50)));
+        assertTrue(recovery.originals(new ClockSnapshot(38000, 75)).isEmpty());
+        assertTrue(recovery.originals(new ClockSnapshot(16000, Math.nextUp(50f))).isEmpty());
+        assertTrue(recovery.originals(new ClockSnapshot(25000, 50)).isEmpty());
+    }
+
+    @Test
+    void completedSaveKeepsOnlyItsPossibleOriginalsAndTheLiveWrite() {
+        var live = new RateWrite(2.25f, 37000, 48000, 50f);
+        var saved = new ClockSnapshot(16000, 50);
+        var recovery = new Recovery(Set.of(new RateWrite(1.5f, 13000, 24000, 50f),
+            new RateWrite(3f, 14000, 24000, 50f), new RateWrite(1.5f, 14000, 24000, 75f), live));
+        var retained = recovery.retaining(saved, live);
+        assertEquals(Set.of(1.5f, 3f), retained.originals(saved));
+        assertEquals(Set.of(live, new RateWrite(1.5f, 16000, 16000, 50f),
+            new RateWrite(3f, 16000, 16000, 50f)), retained.writes());
+        var thirdOriginal = recovery.writing(new RateWrite(4f, 13000, 24000, 50f));
+        assertEquals(2, thirdOriginal.retaining(saved, null).originals(saved).size());
+        assertEquals(Recovery.EMPTY, retained.retaining(new ClockSnapshot(38000, 2.25f), null));
+    }
+
+    @Test
+    void failedJournalReplacementKeepsThePreviousDomainEvidence(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("state.properties");
+        var state = new StateStore(file);
+        var older = new Recovery(Set.of(new RateWrite(1.5f, 13000, 24000, 50f)));
+        String key = "shared/minecraft:overworld";
+        state.journal(key, older);
+        Files.createDirectory(dir.resolve("state.properties.tmp"));
+        Files.writeString(dir.resolve("state.properties.tmp/blocked"), "");
+        var replacement = older.writing(new RateWrite(2.25f, 37000, 48000, 50f));
+        assertThrows(IOException.class, () -> state.journal(key, replacement));
+        assertEquals(older, state.recovery(key));
+        assertEquals(older, new StateStore(file).recovery(key));
+        assertEquals(Recovery.EMPTY, state.recovery("other/minecraft:overworld"));
     }
 }

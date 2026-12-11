@@ -8,25 +8,63 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
 final class StateStore {
-    record Recovery(float original, long from, long through, Set<Float> rates) {
-        boolean owns(long time, float rate) {
-            return time >= from && time <= through && rate != original && rates.contains(rate);
+    record ClockSnapshot(long time, float rate) {}
+
+    record RateWrite(float original, long from, long through, float rate) {
+        RateWrite {
+            if (through < from || !validRate(original) || !validRate(rate) || rate == original) {
+                throw new IllegalArgumentException("Invalid clock recovery entry");
+            }
         }
 
-        Recovery writing(float rate) {
-            Set<Float> updated = new HashSet<>(rates);
-            updated.add(rate);
-            return new Recovery(original, from, through, Set.copyOf(updated));
+        boolean matches(ClockSnapshot clock) {
+            return clock.time() >= from && clock.time() <= through && clock.rate() == rate;
+        }
+    }
+
+    record Recovery(Set<RateWrite> writes) {
+        static final Recovery EMPTY = new Recovery(Set.of());
+
+        Recovery {
+            writes = Set.copyOf(writes);
+        }
+
+        Recovery writing(RateWrite write) {
+            if (writes.contains(write)) return this;
+            Set<RateWrite> updated = new HashSet<>(writes);
+            updated.add(write);
+            return new Recovery(updated);
+        }
+
+        Set<Float> originals(ClockSnapshot clock) {
+            return writes.stream().filter(write -> write.matches(clock)).map(RateWrite::original)
+                .collect(Collectors.toUnmodifiableSet());
+        }
+
+        Recovery retaining(ClockSnapshot saved, RateWrite live) {
+            Set<RateWrite> retained = new HashSet<>();
+            for (float original : originals(saved)) {
+                if (live == null || live.original() != original || !live.matches(saved)) {
+                    retained.add(new RateWrite(original, saved.time(), saved.time(), saved.rate()));
+                    // Two distinct originals already make this exact snapshot ambiguous.
+                    if (retained.size() == 2) break;
+                }
+            }
+            if (live != null) retained.add(live);
+            return new Recovery(retained);
         }
     }
 
@@ -43,31 +81,48 @@ final class StateStore {
         try (InputStream input = Files.newInputStream(file)) {
             properties.load(input);
             String version = properties.getProperty("version");
-            boolean legacy = "1".equals(version);
-            if (!legacy && !"2".equals(version)) throw new IOException("Unsupported SleepSync state version");
-            dirty = legacy;
+            boolean legacyNight = "1".equals(version);
+            boolean legacyClock = legacyNight || "2".equals(version);
+            if (!legacyClock && !"3".equals(version)) throw new IOException("Unsupported SleepSync state version");
+            dirty = legacyClock;
             for (String key : properties.stringPropertyNames()) {
                 String value = properties.getProperty(key);
                 if (key.startsWith("insomnia.")) {
                     Settings.Preference preference = Settings.Preference.valueOf(value);
                     if (preference != Settings.Preference.DEFAULT) preferences.put(UUID.fromString(key.substring(9)), preference);
                 } else if (key.startsWith("night.")) {
-                    NightState night = readNight(value, legacy);
+                    NightState night = readNight(value, legacyNight);
+                    String rewind = properties.getProperty("rewind." + key.substring(6));
+                    if (rewind != null) {
+                        night = new NightState(night.players(), night.natural(), night.resolved(), readRewind(rewind));
+                    }
                     if (!night.equals(NightState.EMPTY)) nights.put(key.substring(6), night);
                 } else if (key.startsWith("clock.")) {
-                    String[] fields = value.split(",", 4);
-                    float original = parseRate(fields[0]);
-                    long from = Long.parseLong(fields[1]);
-                    long through = Long.parseLong(fields[2]);
-                    if (from < 0 || through < from) throw new IllegalArgumentException(key);
-                    Set<Float> rates = Arrays.stream(fields[3].split(",")).map(StateStore::parseRate)
-                        .collect(Collectors.toUnmodifiableSet());
-                    recovery.put(key.substring(6), new Recovery(original, from, through, rates));
+                    Recovery record = readRecovery(value, legacyClock);
+                    if (!record.writes().isEmpty()) recovery.put(key.substring(6), record);
                 }
             }
-        } catch (IllegalArgumentException | IndexOutOfBoundsException error) {
+        } catch (DateTimeParseException | IllegalArgumentException | IndexOutOfBoundsException error) {
             throw new IOException("Invalid SleepSync state at " + file, error);
         }
+    }
+
+    private static Recovery readRecovery(String value, boolean legacy) {
+        Set<RateWrite> writes = new HashSet<>();
+        for (String entry : value.split(";", -1)) {
+            String[] fields = entry.split(",", 4);
+            float original = parseRate(fields[0]);
+            long from = Long.parseLong(fields[1]);
+            long through = Long.parseLong(fields[2]);
+            if (!legacy) {
+                writes.add(new RateWrite(original, from, through, parseRate(fields[3])));
+                continue;
+            }
+            if (from < 0 || through < from) throw new IllegalArgumentException(value);
+            Arrays.stream(fields[3].split(",", -1)).map(StateStore::parseRate).filter(rate -> rate != original)
+                .forEach(rate -> writes.add(new RateWrite(original, from, through, rate)));
+        }
+        return new Recovery(writes);
     }
 
     private static NightState readNight(String value, boolean legacy) {
@@ -87,10 +142,21 @@ final class StateStore {
         return new NightState(Map.copyOf(players), Long.parseLong(fields[0]), Long.parseLong(fields[1]));
     }
 
+    private static NightState.Rewind readRewind(String value) {
+        String[] fields = value.split(",", -1);
+        if (fields.length != 4) throw new IllegalArgumentException(value);
+        Instant saved = fields[3].isEmpty() ? null : Instant.parse(fields[3]);
+        return new NightState.Rewind(Long.parseLong(fields[0]), Long.parseLong(fields[1]), Long.parseLong(fields[2]), saved);
+    }
+
     private static float parseRate(String value) {
         float rate = Float.parseFloat(value);
-        if (!(rate > 0) || !Float.isFinite(rate)) throw new IllegalArgumentException(value);
+        if (!validRate(rate)) throw new IllegalArgumentException(value);
         return rate;
+    }
+
+    private static boolean validRate(float rate) {
+        return rate > 0 && Float.isFinite(rate);
     }
 
     NightState night(String key) {
@@ -98,9 +164,24 @@ final class StateStore {
     }
 
     void night(String key, NightState state) throws IOException {
-        NightState previous = state.equals(NightState.EMPTY) ? nights.remove(key) : nights.put(key, state);
-        dirty |= !state.equals(previous == null ? NightState.EMPTY : previous);
+        dirty |= !night(key).equals(state);
+        if (state.equals(NightState.EMPTY)) nights.remove(key);
+        else nights.put(key, state);
         flush();
+    }
+
+    void saveNight(String key, NightState state) throws IOException {
+        NightState previous = nights.get(key);
+        boolean wasDirty = dirty;
+        try {
+            dirty = true;
+            night(key, state);
+        } catch (IOException error) {
+            if (previous == null) nights.remove(key);
+            else nights.put(key, previous);
+            dirty = wasDirty;
+            throw error;
+        }
     }
 
     Settings.Preference preference(UUID player) {
@@ -126,12 +207,13 @@ final class StateStore {
     }
 
     Recovery recovery(String key) {
-        return recovery.get(key);
+        return recovery.getOrDefault(key, Recovery.EMPTY);
     }
 
     void journal(String key, Recovery record) throws IOException {
+        if (record.writes().isEmpty()) record = null;
         Recovery previous = recovery.get(key);
-        if (java.util.Objects.equals(previous, record)) {
+        if (Objects.equals(previous, record)) {
             flush();
             return;
         }
@@ -150,7 +232,7 @@ final class StateStore {
     void flush() throws IOException {
         if (!dirty) return;
         Properties data = new Properties();
-        data.setProperty("version", "2");
+        data.setProperty("version", "3");
         preferences.forEach((player, preference) -> data.setProperty("insomnia." + player, preference.name()));
         nights.forEach((key, n) -> {
             StringBuilder value = new StringBuilder().append(n.natural()).append(',').append(n.resolved());
@@ -159,9 +241,15 @@ final class StateStore {
                     .append(',').append(entry.getValue().nightsSinceSkip());
             });
             data.setProperty("night." + key, value.toString());
+            NightState.Rewind rewind = n.rewind();
+            if (rewind != null) {
+                data.setProperty("rewind." + key, rewind.previousResolved() + "," + rewind.source() + ","
+                    + rewind.destination() + "," + Objects.toString(rewind.saveBefore(), ""));
+            }
         });
-        recovery.forEach((key, r) -> data.setProperty("clock." + key, r.original() + "," + r.from() + ","
-            + r.through() + "," + r.rates().stream().sorted().map(rate -> rate.toString()).collect(Collectors.joining(","))));
+        recovery.forEach((key, r) -> data.setProperty("clock." + key, r.writes().stream()
+            .map(write -> write.original() + "," + write.from() + "," + write.through() + "," + write.rate())
+            .sorted().collect(Collectors.joining(";"))));
 
         Files.createDirectories(file.toAbsolutePath().getParent());
         Path temp = file.resolveSibling(file.getFileName() + ".tmp");

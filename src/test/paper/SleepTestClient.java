@@ -1,12 +1,16 @@
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.geysermc.geyser.platform.spigot.shaded.net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.geysermc.mcprotocollib.network.Session;
 import org.geysermc.mcprotocollib.network.event.session.DisconnectedEvent;
 import org.geysermc.mcprotocollib.network.event.session.SessionAdapter;
 import org.geysermc.mcprotocollib.network.factory.ClientNetworkSessionFactory;
 import org.geysermc.mcprotocollib.network.packet.Packet;
 import org.geysermc.mcprotocollib.protocol.MinecraftProtocol;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundBossEventPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundSystemChatPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.player.ClientboundPlayerPositionPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.title.ClientboundSetTitleTextPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundPlayerLoadedPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.level.ServerboundAcceptTeleportationPacket;
 
@@ -24,6 +28,13 @@ class SleepTestClient {
                     session.send(new ServerboundAcceptTeleportationPacket(position.getId(), point.getX(),
                         point.getY(), point.getZ(), position.getYRot(), position.getXRot()));
                     session.send(ServerboundPlayerLoadedPacket.INSTANCE);
+                } else if (packet instanceof ClientboundSystemChatPacket chat && !chat.isOverlay()) {
+                    System.out.println("CHAT " + PlainTextComponentSerializer.plainText().serialize(chat.getContent()));
+                } else if (packet instanceof ClientboundSetTitleTextPacket title) {
+                    System.out.println("TITLE " + PlainTextComponentSerializer.plainText().serialize(title.getText()));
+                } else if (packet instanceof ClientboundBossEventPacket bar) {
+                    String title = bar.getTitle() == null ? "" : PlainTextComponentSerializer.plainText().serialize(bar.getTitle());
+                    System.out.println("BOSS " + bar.getAction() + " " + bar.getUuid() + " " + bar.getHealth() + " " + title);
                 }
             }
 

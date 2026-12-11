@@ -134,7 +134,10 @@ messages:
   warp: '<gold>Advancing to morning <progress>% <gray>(<rate>x, <remaining> s)</gray></gold>'
   cancelled: '<gray>Sleep cancelled in <world> <dark_gray>(<reason>)</dark_gray>.</gray>'
   complete: '<gold>Good morning, <world>!</gold>'
+  # Set weather to '' to silence all successful weather announcements.
   weather: '<aqua>The storm in <world> has cleared.</aqua>'
+  weather-rain: '<aqua>The rain in <world> has cleared.</aqua>'
+  weather-thunder: '<aqua>The thunder in <world> has cleared.</aqua>'
   consecutive: '<gray>Your single-sleeper skips in <world>: <consecutive>/<limit>.</gray>'
   upcoming: '<yellow>You have used your skips in <world>. Wait <cooldown_nights> night(s), or let another player advance the night.</yellow>'
   protected: '<yellow>You need <cooldown_nights> more night(s) to reset your skips in <world>. Other players can still sleep.</yellow>'

@@ -136,10 +136,15 @@ final class SleepCommands implements TabExecutor {
             sender.sendMessage("Specify a player for this Night Protection action.");
             return;
         }
-        if (engine.protectionAction(world, action, target)) {
-            sender.sendMessage("Night Protection updated for " + (explicitTarget ? args[3] + " in " : "") + world.getName() + ".");
-            engine.status(world, true, target).forEach(sender::sendMessage);
-        } else sender.sendMessage("Night Protection is unavailable for that world.");
+        try {
+            if (engine.protectionAction(world, action, target)) {
+                sender.sendMessage("Night Protection updated for " + (explicitTarget ? args[3] + " in " : "") + world.getName() + ".");
+                engine.status(world, true, target).forEach(sender::sendMessage);
+            } else sender.sendMessage("Night Protection is unavailable for that world.");
+        } catch (IOException error) {
+            plugin.getLogger().log(Level.SEVERE, "Could not save the Night Protection change in " + world.getName(), error);
+            sender.sendMessage("SleepSync could not save the Night Protection change.");
+        }
     }
 
     private static UUID playerId(CommandSender sender) {

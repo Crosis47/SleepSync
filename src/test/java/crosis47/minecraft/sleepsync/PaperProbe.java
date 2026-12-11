@@ -1,7 +1,17 @@
 package crosis47.minecraft.sleepsync;
 
 import io.papermc.paper.world.WorldClock;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
 import java.util.logging.Level;
+import net.kyori.adventure.bossbar.BossBar;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Difficulty;
 import org.bukkit.GameMode;
@@ -20,11 +30,15 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerBedEnterEvent;
+import org.bukkit.event.weather.ThunderChangeEvent;
+import org.bukkit.event.weather.WeatherChangeEvent;
 import org.bukkit.event.world.ClockTimeSkipEvent;
+import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
 
 public final class PaperProbe extends JavaPlugin implements Listener {
+    private static final float EXTERNAL_RATE = 2.25f;
     private World world;
     private WorldClock clock;
     private Player first;
@@ -33,20 +47,50 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     private Location secondBed;
     private boolean denyBed;
     private boolean denyNight;
+    private boolean denyTimeChange;
+    private boolean markNoticeWarp;
+    private boolean watchReloadSleep;
+    private int reloadSleepAttempts;
+    private int reloadSleepTick;
+    private WeatherCase weatherCase;
+    private int rainAttempts;
+    private int thunderAttempts;
+    private int weatherTimeSkips;
     private boolean probeFailed;
     private int initial;
     private PlayerBedEnterEvent.BedEnterResult lastBedResult;
 
+    private record WeatherCase(boolean rain, boolean thunder, boolean vetoRain, boolean vetoThunder, String notice) {}
+
     @Override
     public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
+        String mode = System.getProperty("sleepsync.probe", "independent");
+        if (mode.startsWith("membership-")) {
+            later(1, () -> begin(mode));
+        } else begin(mode);
+    }
+
+    @EventHandler
+    public void loadSecondBeforeSleepSync(WorldLoadEvent event) {
+        String mode = System.getProperty("sleepsync.probe", "");
+        if ((mode.equals("membership-first") || mode.equals("membership-second")) && event.getWorld().getName().equals("world")) {
+            safely(() -> check(new WorldCreator("second").type(WorldType.FLAT).createWorld() != null, "could not pre-load second world"));
+        }
+    }
+
+    private void begin(String mode) {
         world = Bukkit.getWorlds().getFirst();
         clock = world.getDefaultClock();
-        String mode = System.getProperty("sleepsync.probe", "independent");
-        if (mode.equals("recovery")) {
-            check(rate() == 1.5f, "the interrupted warp rate was not recovered");
-            getLogger().info("SLEEPSYNC_RECOVERY_PASS");
-            later(1, Bukkit::shutdown);
+        if (mode.equals("recovery") || mode.equals("external-restart")) {
+            safely(() -> {
+                boolean recovered = mode.equals("recovery");
+                float expected = recovered ? 1.5f : EXTERNAL_RATE;
+                check(rate() == expected, "restart expected clock rate " + expected + " but found " + rate());
+                check(hasClockEvidence() == recovered, "unexpected clock evidence before the first save after restart");
+                getLogger().info("SLEEPSYNC_RECOVERY_PASS");
+                later(1, Bukkit::shutdown);
+            });
             return;
         }
         await("two Java players", 600, () -> Bukkit.getPlayerExact("RestOne") != null
@@ -65,11 +109,44 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         secondBed = bed(12);
         first.teleport(firstBed.clone().add(0.5, 0.55, 0.5));
         second.teleport(secondBed.clone().add(0.5, 0.55, 0.5));
-        if (mode.equals("shared")) later(30, this::sharedClock);
-        else later(30, this::vetoedBed);
+        switch (mode) {
+            case "shared" -> later(30, this::sharedClock);
+            case "membership-first", "membership-second" -> later(30, this::verifyMembershipStartup);
+            case "membership-late" -> later(30, this::sharedMembership);
+            case "independent" -> later(30, this::vetoedBed);
+            case "weather" -> later(30, this::weather);
+            case "notices" -> later(30, this::notices);
+            case "night-rewind", "night-stale" -> later(30, () -> prepareRewind(mode.equals("night-rewind")));
+            case "night-rewind-restart", "night-stale-restart" -> later(30,
+                () -> completeRewind(mode.equals("night-rewind-restart")));
+            default -> later(30, () -> crashAfterTakeover(mode));
+        }
     }
 
     private Location bed(int x) {
+        return bed(world, x);
+    }
+
+    private void notices() {
+        first.addAttachment(this, "sleepsync.notify.title", false);
+        second.addAttachment(this, "sleepsync.notify.chat", false);
+        first.showBossBar(BossBar.bossBar(Component.text("Other plugin"), 1, BossBar.Color.BLUE, BossBar.Overlay.PROGRESS));
+        atNight(() -> {
+            markNoticeWarp = true;
+            sleep(first, firstBed);
+            await("warp clock rate", 100, () -> rate() != 1.5f, () -> later(22, () -> {
+                first.sendMessage(Component.text("Before cancel"));
+                check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync cancel " + world.getName()),
+                    "cancel command unavailable");
+                check(rate() == 1.5f, "warp was not cancelled");
+                first.sendMessage(Component.text("After cancel"));
+                getLogger().info("SLEEPSYNC_NOTICES_PASS");
+                later(10, Bukkit::shutdown);
+            }));
+        });
+    }
+
+    private Location bed(World world, int x) {
         int y = world.getHighestBlockYAt(x, 8) + 1;
         var foot = world.getBlockAt(x, y, 8);
         if (foot.getType() == Material.WHITE_BED) foot = foot.getRelative(BlockFace.DOWN);
@@ -212,28 +289,141 @@ public final class PaperProbe extends JavaPlugin implements Listener {
                 await("other player's sunrise", 200, () -> !first.isSleeping() && !second.isSleeping()
                     && world.getTime() < 8 && rate() == 1.5f, () -> {
                         check(skips(first) == 0 && skips(second) == 1, "other player's skip did not clear the wait");
-                        later(5, this::weather);
+                        later(5, this::naturalProtection);
                     });
             });
         });
     }
 
     private void weather() {
+        String previous = weatherConfig();
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync protection activate " + world.getName()
+            + " " + first.getName()) && skips(first) == 3, "could not establish a Night Protection baseline");
+        world.setClockRate(clock, 1.5f);
         world.setFullTime(clock, world.getFullTime(clock) / 24000 * 24000 + 4500);
+        world.setClockPaused(clock, true);
+        world.setGameRule(GameRules.PLAYERS_SLEEPING_PERCENTAGE, 100);
+        check(second.performCommand("sleepsync insomnia on"), "awake player could not opt in to shared rest");
+        second.addAttachment(this, "sleepsync.notify.chat", false);
+        List<WeatherCase> cases = List.of(
+            new WeatherCase(true, true, false, false, "Probe storm cleared in world."),
+            new WeatherCase(true, true, true, true, "weather clearing was declined, rain and thunder remain"),
+            new WeatherCase(true, false, false, false, "The rain in world has cleared."),
+            new WeatherCase(false, true, false, false, "The thunder in world has cleared."),
+            new WeatherCase(true, true, true, false, "weather clearing was declined, rain remains"),
+            new WeatherCase(true, true, false, true, "weather clearing was declined, thunder remains"));
+        weatherCases(previous, cases, 0);
+    }
+
+    private void weatherCases(String previous, List<WeatherCase> cases, int index) {
+        if (index == cases.size()) {
+            check(weatherNotices(second).isEmpty(), "weather chat ignored notification permission");
+            getLogger().info("SLEEPSYNC_WEATHER_PASS");
+            Bukkit.shutdown();
+            return;
+        }
+        WeatherCase test = cases.get(index);
+        writeWeatherConfig(previous.replace("  time-warp:", """
+              weather:
+                clear-rain: %b
+                clear-thunder: %b
+              time-warp:""".indent(2).stripTrailing().formatted(test.rain(), test.thunder()))
+            + "\nmessages:\n  weather: '<aqua>Probe storm cleared in <world>.</aqua>'\n");
         world.setStorm(true);
         world.setThundering(true);
         world.setWeatherDuration(6000);
         world.setThunderDuration(6000);
-        await("daytime thunder to darken the sky", 250, () -> !world.isDayTime(), () -> {
-            long before = world.getFullTime(clock);
-            sleep(first, firstBed);
-            await("daytime thunder clears", 120, () -> !world.isThundering(), () -> {
-                check(!world.hasStorm() && world.getFullTime(clock) - before < 180,
-                    "daytime sleep advanced the clock or left rain");
-                check(rate() == 1.5f, "weather session changed the clock rate");
-                later(5, this::naturalProtection);
+        Runnable next = () -> weatherCases(previous, cases, index + 1);
+        await("daytime thunder to darken the sky", 250, () -> !world.isDayTime(),
+            () -> later(10, () -> weatherAttempt(test, true, () -> {
+                if (test.vetoRain() && test.vetoThunder()) {
+                    check(first.isSleeping(), "vetoed sleeper left bed before the reentry check");
+                    world.setThundering(false);
+                    world.setThundering(true);
+                    world.setThunderDuration(6000);
+                    weatherAttempt(test, false, () -> {
+                        check(first.isSleeping(), "the new weather episode required bed reentry");
+                        first.wakeup(false);
+                        later(5, () -> weatherAttempt(cases.getFirst(), true, next));
+                    });
+                } else {
+                    if (first.isSleeping()) first.wakeup(false);
+                    later(5, next);
+                }
+            })));
+    }
+
+    private void weatherAttempt(WeatherCase test, boolean enterBed, Runnable next) {
+        int beforeNotices = weatherNotices(first).size();
+        long beforeTime = world.getFullTime(clock);
+        String beforeProtection = String.join(",", nightFields());
+        weatherCase = test;
+        rainAttempts = 0;
+        thunderAttempts = 0;
+        weatherTimeSkips = 0;
+        second.setStatistic(Statistic.TIME_SINCE_REST, 500);
+        check(world.hasStorm() && world.isThundering() && !world.isDayTime(), "storm unavailable for " + test);
+        if (enterBed) sleep(first, firstBed);
+        later(20, () -> {
+            checkWeatherAttempts(test);
+            // Once the attempted setters have run, put known timers on the vetoed fields.
+            if (test.vetoRain()) world.setWeatherDuration(6000);
+            if (test.vetoThunder()) world.setThunderDuration(6000);
+            later(65, () -> {
+                checkWeatherAttempts(test);
+                check(world.hasStorm() == (!test.rain() || test.vetoRain())
+                    && world.isThundering() == (!test.thunder() || test.vetoThunder()), "weather flags for " + test);
+                check(!test.vetoRain() || world.getWeatherDuration() > 5900 && world.getWeatherDuration() < 6000,
+                    "repeated setter disturbed vetoed rain duration");
+                check(!test.vetoThunder() || world.getThunderDuration() > 5900 && world.getThunderDuration() < 6000,
+                    "repeated setter disturbed vetoed thunder duration");
+                check(weatherTimeSkips == 0 && world.getFullTime(clock) == beforeTime
+                    && world.isClockPaused(clock) && rate() == 1.5f, "daytime weather sleep changed the clock");
+                check(String.join(",", nightFields()).equals(beforeProtection), "daytime weather sleep changed Night Protection");
+                boolean success = !test.vetoRain() && !test.vetoThunder();
+                check(success ? !first.isSleeping() && insomnia(second) < 100 : insomnia(second) > 500,
+                    "unexpected shared rest for " + test);
+                List<String> all = weatherNotices(first);
+                List<String> notices = all.subList(beforeNotices, all.size());
+                check(notices.size() == 1 && notices.getFirst().contains(test.notice()),
+                    "expected one weather notice for " + test + ", got " + notices);
+                weatherCase = null;
+                next.run();
             });
         });
+    }
+
+    private void checkWeatherAttempts(WeatherCase test) {
+        check(rainAttempts == (test.rain() ? 1 : 0) && thunderAttempts == (test.thunder() ? 1 : 0),
+            "unexpected rain/thunder attempts " + rainAttempts + "/" + thunderAttempts + " for " + test
+                + " (sleeping=" + first.isSleeping() + ", rain=" + world.hasStorm()
+                + ", thunder=" + world.isThundering() + ", daytime=" + world.isDayTime() + ")");
+    }
+
+    private List<String> weatherNotices(Player player) {
+        try (var lines = Files.lines(Path.of(player.getName() + ".log"))) {
+            return lines.filter(line -> line.startsWith("CHAT ") && (line.contains("has cleared.")
+                || line.contains("Probe storm cleared") || line.contains("weather clearing was declined"))).toList();
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    private String weatherConfig() {
+        try {
+            return Files.readString(getDataFolder().toPath().getParent().resolve("SleepSync/config.yml"));
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    private void writeWeatherConfig(String config) {
+        try {
+            Files.writeString(getDataFolder().toPath().getParent().resolve("SleepSync/config.yml"), config);
+            check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync reload"), "weather reload unavailable");
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
     }
 
     private void naturalProtection() {
@@ -263,20 +453,173 @@ public final class PaperProbe extends JavaPlugin implements Listener {
     }
 
     private int skips(java.util.UUID player) {
-        var file = getDataFolder().toPath().getParent().resolve("SleepSync/state.properties");
-        var state = new java.util.Properties();
-        try (var input = java.nio.file.Files.newInputStream(file)) {
-            state.load(input);
-            String night = state.getProperty("night." + world.getUID() + "/" + clock.getKey().asString());
-            if (night == null) return 0;
-            String[] fields = night.split(",");
-            for (int i = 2; i < fields.length; i += 3) {
-                if (fields[i].equals(player.toString())) return Integer.parseInt(fields[i + 1]);
-            }
-            return 0;
-        } catch (java.io.IOException error) {
-            throw new java.io.UncheckedIOException(error);
+        return nightProgress(player, 1);
+    }
+
+    private int waited(Player player) {
+        return nightProgress(player.getUniqueId(), 2);
+    }
+
+    private int nightProgress(java.util.UUID player, int offset) {
+        String[] fields = nightFields();
+        for (int i = 2; i < fields.length; i += 3) {
+            if (fields[i].equals(player.toString())) return Integer.parseInt(fields[i + offset]);
         }
+        return 0;
+    }
+
+    private Path stateFile() {
+        return getDataFolder().toPath().getParent().resolve("SleepSync/state.properties");
+    }
+
+    private Properties savedState() {
+        var state = new Properties();
+        try (var input = Files.newInputStream(stateFile())) {
+            state.load(input);
+            return state;
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    private String[] nightFields() {
+        return savedState().getProperty("night." + world.getUID() + "/" + clock.getKey().asString(), "-1,-1").split(",");
+    }
+
+    private void prepareRewind(boolean saveRewind) {
+        world.setAutoSave(false);
+        world.setClockRate(clock, 1.5f);
+        commandTime(18, 13000);
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all flush"), "could not save the older clock");
+        commandTime(20, 13000);
+        later(5, () -> skipWithFirst(() -> {
+            check(Long.parseLong(nightFields()[1]) == 20 && skips(first) == 1, "initial skip was not credited");
+            check(protectionCommand("activate", second.getName()).stream().anyMatch(line -> line.contains("updated for")),
+                "activation success feedback was missing");
+            commandTime(22, 13000);
+            later(25, () -> {
+                checkRewindProgress(1, 0, 20);
+                sleep(first, firstBed);
+                await("warp before interruption", 100, () -> rate() > 1.5f, () -> {
+                    first.wakeup(false);
+                    await("rate restored after interrupted warp", 50, () -> rate() == 1.5f,
+                        () -> applyRewind(saveRewind));
+                });
+            });
+        }));
+    }
+
+    private void applyRewind(boolean saveRewind) {
+        checkRewindProgress(1, 0, 20);
+        denyTimeChange = true;
+        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:time set " + (17 * 24000 + 13000));
+        denyTimeChange = false;
+        later(25, () -> {
+            check(Math.floorDiv(world.getFullTime(clock), 24000) == 22, "declined command changed Paper's clock");
+            checkRewindProgress(1, 0, 20);
+            commandTime(17, 13000);
+            later(25, () -> {
+                checkRewindProgress(1, 0, 16);
+                if (saveRewind) {
+                    check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all flush"), "could not save the rewind");
+                }
+                getLogger().info("SLEEPSYNC_REWIND_READY");
+            });
+        });
+    }
+
+    private void completeRewind(boolean saved) {
+        int day = saved ? 17 : 18;
+        check(Math.floorDiv(world.getFullTime(clock), 24000) == day, "Paper loaded the wrong clock snapshot");
+        checkRewindProgress(1, 0, saved ? 16 : 20);
+        skipWithFirst(() -> {
+            if (!saved) {
+                checkRewindProgress(1, 0, 20);
+                finishRewindProbe();
+                return;
+            }
+            checkRewindProgress(2, 1, 17);
+            commandTime(17, 13000);
+            later(5, () -> skipWithFirst(() -> {
+                checkRewindProgress(2, 1, 17);
+                world.setClockRate(clock, 200);
+                commandTime(18, 6500);
+                await("fully observed natural night after rewind", 160, () -> waited(second) == 2, () -> {
+                    world.setClockRate(clock, 1.5f);
+                    checkRewindProgress(2, 2, 18);
+                    verifyFailedProtectionCommands();
+                    finishRewindProbe();
+                });
+            }));
+        });
+    }
+
+    private void checkRewindProgress(int firstSkips, int secondWaited, long resolved) {
+        check(skips(first) == firstSkips && skips(second) == 3 && waited(second) == secondWaited
+            && Long.parseLong(nightFields()[1]) == resolved,
+            "unexpected Night Protection progress at clock " + world.getFullTime(clock) + " " + List.of(nightFields()));
+    }
+
+    private void skipWithFirst(Runnable after) {
+        sleep(first, firstBed);
+        await("single-sleeper sunrise", 180, () -> !first.isSleeping() && world.getTime() < 8 && rate() == 1.5f,
+            () -> later(3, after));
+    }
+
+    private void commandTime(int day, int timeOfDay) {
+        long time = day * 24000L + timeOfDay;
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:time set " + time), "time command unavailable");
+        check(world.getFullTime(clock) == time, "time command did not set the absolute clock to " + time);
+    }
+
+    private List<String> protectionCommand(String action, String target) {
+        List<String> feedback = new ArrayList<>();
+        var sender = Bukkit.createCommandSender(message -> feedback.add(PlainTextComponentSerializer.plainText().serialize(message)));
+        check(Bukkit.dispatchCommand(sender, "sleepsync protection " + action + " " + world.getName() + " " + target),
+            "Night Protection command unavailable");
+        return feedback;
+    }
+
+    private void verifyFailedProtectionCommands() {
+        List<String> status = protectionCommand("status", first.getName());
+        check(status.stream().anyMatch(line -> line.contains("2/3 single-sleeper skips")), "unexpected status " + status);
+        check(!first.hasPermission("sleepsync.protection.manage"), "test player has administrative permission");
+        Bukkit.dispatchCommand(first, "sleepsync protection reset");
+        check(protectionCommand("status", first.getName()).equals(status), "unprivileged reset changed live status");
+        Path temp = stateFile().resolveSibling("state.properties.tmp");
+        try {
+            Path child = Files.writeString(Files.createDirectory(temp).resolve("blocked"), "");
+            for (String action : List.of("activate", "reset", "deactivate")) {
+                List<String> feedback = protectionCommand(action, first.getName());
+                check(feedback.equals(List.of("SleepSync could not save the Night Protection change.")),
+                    "unexpected " + action + " feedback " + feedback);
+                check(protectionCommand("status", first.getName()).equals(status), "failed " + action + " changed live status");
+                checkRewindProgress(2, 2, 18);
+            }
+            Files.delete(child);
+            Files.delete(temp);
+            List<String> feedback = protectionCommand("deactivate", first.getUniqueId().toString());
+            check(feedback.stream().anyMatch(line -> line.contains("updated for")) && skips(first) == 0,
+                "successful deactivation did not publish the persisted reset " + feedback);
+
+            Path config = stateFile().resolveSibling("config.yml");
+            Files.writeString(config, Files.readString(config).replace("persist-state: true", "persist-state: false"));
+            check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync reload"), "reload command unavailable");
+            child = Files.writeString(Files.createDirectory(temp).resolve("blocked"), "");
+            feedback = protectionCommand("activate", first.getName());
+            check(feedback.stream().anyMatch(line -> line.contains("updated for"))
+                && feedback.stream().anyMatch(line -> line.contains("3/3 single-sleeper skips")) && skips(first) == 0,
+                "in-memory activation did not work with writing blocked " + feedback);
+            Files.delete(child);
+            Files.delete(temp);
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    private void finishRewindProbe() {
+        getLogger().info("SLEEPSYNC_REWIND_PASS");
+        Bukkit.shutdown();
     }
 
     private void instant() {
@@ -325,6 +668,54 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         });
     }
 
+    private void crashAfterTakeover(String mode) {
+        // The explicit flush still saves this world. Keep the later changes out of autosaves.
+        world.setAutoSave(false);
+        atNight(() -> {
+            sleep(first, firstBed);
+            await("warp before takeover", 100, () -> rate() > 1.5f, () -> {
+                check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all flush"), "warp save unavailable");
+                world.setClockRate(clock, EXTERNAL_RATE);
+                later(25, () -> {
+                    check(rate() == EXTERNAL_RATE, "SleepSync overwrote the external rate during takeover");
+                    check(hasClockEvidence(), "SleepSync retired evidence for the saved warp during takeover");
+                    first.wakeup(false);
+                    switch (mode) {
+                        case "saved-takeover" -> saveExternalRate();
+                        case "later-warp" -> {
+                            long tomorrow = (world.getFullTime(clock) / 24000 + 1) * 24000;
+                            world.setFullTime(clock, tomorrow + 13000);
+                            later(5, () -> {
+                                check(rate() == EXTERNAL_RATE, "the later warp lost its original rate");
+                                sleep(first, firstBed);
+                                await("later warp", 100, () -> rate() > EXTERNAL_RATE,
+                                    () -> getLogger().info("SLEEPSYNC_TAKEOVER_PASS"));
+                            });
+                        }
+                        default -> getLogger().info("SLEEPSYNC_TAKEOVER_PASS");
+                    }
+                });
+            });
+        });
+    }
+
+    private void saveExternalRate() {
+        world.save();
+        later(25, () -> {
+            check(hasClockEvidence(), "a world-only save retired evidence for the shared clock");
+            check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all"), "external rate save unavailable");
+            await("retirement after the shared clock save", 100, () -> !hasClockEvidence(), () -> {
+                check(rate() == EXTERNAL_RATE, "SleepSync changed the saved external rate");
+                getLogger().info("SLEEPSYNC_TAKEOVER_PASS");
+                Bukkit.shutdown();
+            });
+        });
+    }
+
+    private boolean hasClockEvidence() {
+        return savedState().stringPropertyNames().stream().anyMatch(key -> key.startsWith("clock."));
+    }
+
     private void sharedClock() {
         var secondary = new WorldCreator("second").type(WorldType.FLAT).createWorld();
         check(secondary != null, "could not create the second Overworld");
@@ -348,6 +739,118 @@ public final class PaperProbe extends JavaPlugin implements Listener {
         });
     }
 
+    private void sharedMembership() {
+        String key = "night.shared/" + clock.getKey().asString();
+        String original = "-1,-1," + first.getUniqueId() + ",1,1";
+        checkSharedStatus("0/3 single-sleeper skips");
+        protectionCommand("activate", first.getName());
+        checkSharedStatus("3/3 single-sleeper skips");
+        reloadMembership();
+        check(original.equals(savedState().getProperty(key)), "memory-only changes erased saved progress");
+
+        World secondary = createSecond();
+        checkSharedStatus("1/2 single-sleeper skips", "3 night(s) until reset");
+        check(Bukkit.unloadWorld(secondary, true), "could not unload the persistent member");
+        reloadMembership();
+        checkSharedStatus("1/3 single-sleeper skips");
+        protectionCommand("deactivate", first.getName());
+        checkSharedStatus("0/3 single-sleeper skips");
+        check(original.equals(savedState().getProperty(key)), "temporary loss of persistence erased saved progress");
+        secondary = createSecond();
+        checkSharedStatus("0/2 single-sleeper skips");
+        check(!savedState().getProperty(key, "").contains(first.getUniqueId().toString()),
+            "returning member replaced live progress with the older saved streak");
+        verifyReloadSleep(secondary, key);
+    }
+
+    private void verifyMembershipStartup() {
+        check(Bukkit.getWorld("second") != null, "the second world was unavailable at startup");
+        checkSharedStatus("1/2 single-sleeper skips", "3 night(s) until reset");
+        check(("-1,-1," + first.getUniqueId() + ",1,1").equals(savedState().getProperty("night.shared/" + clock.getKey())),
+            "startup rewrote the saved streak");
+        getLogger().info("SLEEPSYNC_MEMBERSHIP_PASS");
+        Bukkit.shutdown();
+    }
+
+    private World createSecond() {
+        World secondary = new WorldCreator("second").type(WorldType.FLAT).createWorld();
+        check(secondary != null && secondary.getFullTime(clock) == world.getFullTime(clock), "second clock is not shared");
+        return secondary;
+    }
+
+    private void membershipConfig(boolean primaryPersists, boolean secondPersists, boolean secondEnabled) {
+        try {
+            Files.writeString(stateFile().resolveSibling("config.yml"), membershipSettings(primaryPersists, secondPersists, secondEnabled));
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    static String membershipSettings(boolean primaryPersists, boolean secondPersists, boolean secondEnabled) {
+        return """
+                config-version: 1
+                debug: true
+                defaults:
+                  sleep:
+                    warmup-seconds: 0
+                    participation-seconds: 2
+                  time-warp:
+                    duration-seconds: 2
+                  night-protection:
+                    cooldown-nights: 2
+                    persist-state: %s
+                worlds:
+                  second:
+                    enabled: %s
+                    night-protection:
+                      cooldown-nights: 4
+                      max-consecutive-single-sleeper-skips: 2
+                      persist-state: %s
+                """.formatted(primaryPersists, secondEnabled, secondPersists);
+    }
+
+    private void reloadMembership() {
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "sleepsync reload"), "reload command unavailable");
+    }
+
+    private void checkSharedStatus(String... expected) {
+        String status = String.join(" ", protectionCommand("status", first.getName()));
+        for (String text : expected) check(status.contains(text), "unexpected shared protection status " + status);
+    }
+
+    private void verifyReloadSleep(World secondary, String key) {
+        membershipConfig(true, true, false);
+        reloadMembership();
+        secondary.setGameRule(GameRules.PLAYERS_SLEEPING_PERCENTAGE, 100);
+        Location bed = bed(secondary, 8);
+        second.teleport(bed.clone().add(3, 0.55, 0.5));
+        atNight(() -> {
+            sleep(first, bed);
+            later(45, () -> {
+                check(first.isSleeping() && rate() == 1.5f, "disabled world did not leave the player sleeping");
+                membershipConfig(true, true, true);
+                watchReloadSleep = true;
+                int adoptedAt = Bukkit.getCurrentTick();
+                reloadMembership();
+                // Reload once more while the world stays enabled. The first adoption time must survive.
+                later(25, () -> {
+                    check(reloadSleepAttempts == 0, "adopted sleeper qualified before their participation time");
+                    reloadMembership();
+                    String expectedStreak = first.getUniqueId() + ",1,0";
+                    await("adopted sleeper completes one night", 140,
+                        () -> !first.isSleeping() && world.getTime() < 8 && rate() == 1.5f
+                            && savedState().getProperty(key, "").contains(expectedStreak), () -> {
+                            int elapsed = reloadSleepTick - adoptedAt;
+                            check(reloadSleepAttempts == 1 && elapsed >= 40 && elapsed < 65,
+                                "adopted sleep participation was not preserved across reloads: " + elapsed);
+                            getLogger().info("SLEEPSYNC_MEMBERSHIP_PASS");
+                            Bukkit.shutdown();
+                        });
+                });
+            });
+        });
+    }
+
     @EventHandler(priority = EventPriority.LOW)
     public void bedEnter(PlayerBedEnterEvent event) {
         lastBedResult = event.getBedEnterResult();
@@ -356,7 +859,37 @@ public final class PaperProbe extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.LOW)
     public void skip(ClockTimeSkipEvent event) {
+        if (weatherCase != null) weatherTimeSkips++;
+        if (watchReloadSleep && event.getSkipReason() == ClockTimeSkipEvent.SkipReason.NIGHT_SKIP) {
+            reloadSleepAttempts++;
+            reloadSleepTick = Bukkit.getCurrentTick();
+        }
         if (denyNight && event.getSkipReason() == ClockTimeSkipEvent.SkipReason.NIGHT_SKIP) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.LOW)
+    public void weatherChange(WeatherChangeEvent event) {
+        if (weatherCase == null || event.getWorld() != world || event.toWeatherState()
+            || event.getCause() != WeatherChangeEvent.Cause.PLUGIN) return;
+        rainAttempts++;
+        if (weatherCase.vetoRain()) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.LOW)
+    public void thunderChange(ThunderChangeEvent event) {
+        if (weatherCase == null || event.getWorld() != world || event.toThunderState()
+            || event.getCause() != ThunderChangeEvent.Cause.PLUGIN) return;
+        thunderAttempts++;
+        if (weatherCase.vetoThunder()) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void declineTimeChange(ClockTimeSkipEvent event) {
+        if (denyTimeChange) event.setCancelled(true);
+        if (markNoticeWarp && event.getSkipReason() == ClockTimeSkipEvent.SkipReason.NIGHT_SKIP) {
+            markNoticeWarp = false;
+            later(1, () -> first.sendMessage(Component.text("Tick after warp started")));
+        }
     }
 
     private void atNight(Runnable action) {

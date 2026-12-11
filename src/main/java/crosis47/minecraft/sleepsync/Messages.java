@@ -26,6 +26,13 @@ final class Messages {
         announce(player, channels, render(settings, key, values));
     }
 
+    static void announce(Settings settings, World world, String key, Map<String, ?> values) {
+        if (settings.messages().getOrDefault(key, "").isBlank()) return;
+        Settings.Notices channels = settings.forWorld(world).notices();
+        Component message = render(settings, key, values);
+        for (Player player : world.getPlayers()) announce(player, channels, message);
+    }
+
     private static void announce(Player player, Settings.Notices channels, Component message) {
         if (channels.chat() && permitted(player, "chat")) player.sendMessage(message);
         if (channels.titles() && permitted(player, "title")) player.showTitle(Title.title(message, Component.empty()));
@@ -43,11 +50,14 @@ final class Messages {
         private BossBar bar;
         private final java.util.Set<UUID> viewers = new java.util.HashSet<>();
 
-        void show(Settings settings, World world, String key, Map<String, ?> values, boolean progress, double fraction) {
-            if (settings.messages().getOrDefault(key, "").isBlank()) return;
+        void show(Settings settings, World world, String key, Map<String, ?> values, double fraction) {
+            if (settings.messages().getOrDefault(key, "").isBlank()) {
+                close();
+                return;
+            }
             Component message = render(settings, key, values);
             Settings.Notices channels = settings.forWorld(world).notices();
-            if (progress && channels.bossBar()) {
+            if (channels.bossBar()) {
                 if (bar == null) bar = BossBar.bossBar(message, 0, BossBar.Color.YELLOW, BossBar.Overlay.PROGRESS);
                 bar.name(message).progress((float) Math.clamp(fraction, 0, 1));
                 for (UUID id : java.util.Set.copyOf(viewers)) {
@@ -56,9 +66,8 @@ final class Messages {
                 }
             }
             for (Player player : world.getPlayers()) {
-                if (!progress) announce(player, channels, message);
-                if (progress && channels.actionBar() && permitted(player, "actionbar")) player.sendActionBar(message);
-                if (progress && bar != null && permitted(player, "bossbar") && viewers.add(player.getUniqueId())) {
+                if (channels.actionBar() && permitted(player, "actionbar")) player.sendActionBar(message);
+                if (bar != null && permitted(player, "bossbar") && viewers.add(player.getUniqueId())) {
                     player.showBossBar(bar);
                 }
             }

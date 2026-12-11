@@ -26,9 +26,10 @@ tasks.withType(JavaCompile).configureEach {
     options.release = 25
 }
 
+def pluginVersion = project.version.toString()
 processResources {
-    inputs.property('version', project.version)
-    filesMatching('plugin.yml') { expand(version: project.version) }
+    inputs.property('version', pluginVersion)
+    filesMatching('plugin.yml') { expand(version: pluginVersion) }
 }
 
 tasks.withType(AbstractArchiveTask).configureEach {
@@ -36,9 +37,8 @@ tasks.withType(AbstractArchiveTask).configureEach {
     reproducibleFileOrder = true
 }
 
-test { useJUnitPlatform() }
-
 test {
+    useJUnitPlatform()
     exclude '**/PaperIntegration.class'
 }
 

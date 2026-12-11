@@ -3,6 +3,7 @@ package crosis47.minecraft.sleepsync;
 import io.papermc.paper.event.world.WorldGameRuleChangeEvent;
 import io.papermc.paper.world.WorldClock;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -18,6 +19,7 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.Statistic;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Cancellable;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -64,6 +66,8 @@ final class SleepEngine implements Listener {
         private final Domain domain;
         private final Map<UUID, Integer> beds = new HashMap<>();
         private Settings.WorldSettings rules;
+        private Session clearingWeather;
+        private boolean weatherAttempted;
         private String lastPlayer = "";
         private int lastSleepers = -1;
         private int lastRequired = -1;
@@ -88,10 +92,15 @@ final class SleepEngine implements Listener {
         private final String key;
         private final WorldClock clock;
         private final Map<UUID, RestWorld> worlds = new LinkedHashMap<>();
-        private NightState night;
+        private NightState night = NightState.EMPTY;
+        private NightState dormantNight = NightState.EMPTY;
+        private TimeChange timeChange;
         private Settings.Protection protection;
         private int enabledWorlds;
         private Session session;
+        private PaperClockSave clockSave;
+        private boolean clockSaveUnavailable;
+        private boolean clockSaveWarning;
         private boolean queued;
         private boolean hadBeds;
         private boolean suppressed;
@@ -101,10 +110,9 @@ final class SleepEngine implements Listener {
         private boolean lastAdvancing;
         private int lastTick;
 
-        Domain(String key, WorldClock clock, NightState night) {
+        Domain(String key, WorldClock clock) {
             this.key = key;
             this.clock = clock;
-            this.night = night;
         }
 
         RestWorld representative() {
@@ -121,6 +129,15 @@ final class SleepEngine implements Listener {
     }
 
     private record Population(int eligible, int present, int sleeping, Set<UUID> rested) {}
+    private record TimeChange(ClockTimeSkipEvent event, long before, Instant saveBefore) {}
+    private record WeatherOutcome(boolean rainRemaining, boolean thunderRemaining) {
+        String declinedReason() {
+            if (rainRemaining && thunderRemaining) return "weather clearing was declined, rain and thunder remain";
+            if (rainRemaining) return "weather clearing was declined, rain remains";
+            if (thunderRemaining) return "weather clearing was declined, thunder remains";
+            return null;
+        }
+    }
     private record Conditions(Population local, int required, boolean solo) {
         boolean met() {
             return local.sleeping() >= required;
@@ -152,12 +169,11 @@ final class SleepEngine implements Listener {
         private long previousTime;
         private float originalRate;
         private float writtenRate;
+        private StateStore.RateWrite rateWrite;
         private long timeWriteCap;
-        private boolean hasWritten;
         private boolean externalTime;
         private boolean rainChanged;
         private boolean thunderChanged;
-        private boolean armed;
 
         Session(RestWorld source, long time, boolean weather, Conditions conditions) {
             this.source = source;
@@ -174,7 +190,8 @@ final class SleepEngine implements Listener {
     }
 
     void start() {
-        for (World world : Bukkit.getWorlds()) addWorld(world);
+        for (World world : Bukkit.getWorlds()) registerWorld(world);
+        for (Domain domain : domains.values()) reconcileDomain(domain);
         tracker = Bukkit.getScheduler().runTaskTimer(plugin, this::track, 1, 20);
     }
 
@@ -182,6 +199,7 @@ final class SleepEngine implements Listener {
         stopping = true;
         if (tracker != null) tracker.cancel();
         for (Domain domain : domains.values()) {
+            verifyTimeChange(domain);
             if (domain.session != null) finish(domain.session, "server stopping");
         }
         domains.clear();
@@ -194,31 +212,60 @@ final class SleepEngine implements Listener {
         }
         settings = replacement;
         for (Domain domain : domains.values()) {
-            for (RestWorld world : domain.worlds.values()) world.rules = settings.forWorld(world.world);
-            updateDomainRules(domain);
-            updateNight(domain, domain.night);
+            for (RestWorld world : domain.worlds.values()) {
+                boolean enabled = world.enabled();
+                Settings.Weather previousWeather = world.rules.weather();
+                world.rules = settings.forWorld(world.world);
+                if (!world.rules.weather().equals(previousWeather)) world.weatherAttempted = false;
+                if (!world.enabled()) world.beds.clear();
+                else if (!enabled) seedBeds(world);
+            }
             domain.suppressed = false;
-            queue(domain);
+            reconcileDomain(domain);
         }
     }
 
-    private void addWorld(World world) {
+    private Domain registerWorld(World world) {
         WorldClock clock = world.getDefaultClock();
-        if (clock == null || worlds.containsKey(world.getUID())) return;
+        if (clock == null || worlds.containsKey(world.getUID())) return null;
         String key = key(world, clock);
-        Domain domain = domains.computeIfAbsent(key, ignored -> new Domain(key, clock, state.night(key)));
+        Domain domain = domains.computeIfAbsent(key, ignored -> new Domain(key, clock));
         RestWorld local = new RestWorld(world, domain, settings.forWorld(world));
         domain.worlds.put(world.getUID(), local);
         worlds.put(world.getUID(), local);
         if (domain.session != null) finish(domain.session, "clock membership changed");
         if (domain.worlds.size() == 1) recover(domain);
-        if (local.enabled()) {
-            for (Player player : world.getPlayers()) {
-                if (player.isSleeping()) local.beds.put(player.getUniqueId(), Bukkit.getCurrentTick());
-            }
+        if (local.enabled()) seedBeds(local);
+        return domain;
+    }
+
+    private void seedBeds(RestWorld local) {
+        int entered = Bukkit.getCurrentTick();
+        for (Player player : local.world.getPlayers()) {
+            if (player.isSleeping()) local.beds.putIfAbsent(player.getUniqueId(), entered);
         }
+    }
+
+    private void reconcileDomain(Domain domain) {
+        boolean initial = domain.protection == null;
+        boolean wasPersistent = !initial && domain.protection.persist();
         updateDomainRules(domain);
-        if (domain.worlds.size() == 1 && !domain.protection.persist()) updateNight(domain, NightState.EMPTY);
+        if (initial) {
+            // Resolve the saved boundary against the clock at registration, even if adoption comes later.
+            NightState savedNight = state.night(domain.key);
+            long time = domain.representative().world.getFullTime(domain.clock);
+            Instant save = null;
+            if (savedNight.rewind() != null) {
+                StateStore.ClockSnapshot saved = savedClock(domain);
+                if (saved != null && saved.time() == time) save = clockLastSaved(domain);
+            }
+            domain.dormantNight = savedNight.resume(time, save);
+        }
+        if (!wasPersistent && domain.protection.persist()) {
+            NightState adopted = domain.dormantNight.equals(NightState.EMPTY) ? domain.night : domain.dormantNight;
+            domain.dormantNight = NightState.EMPTY;
+            updateNight(domain, adopted);
+        }
         queue(domain);
     }
 
@@ -228,18 +275,63 @@ final class SleepEngine implements Listener {
 
     private void recover(Domain domain) {
         StateStore.Recovery recovery = state.recovery(domain.key);
-        if (recovery == null) return;
+        if (recovery.writes().isEmpty()) return;
+        StateStore.ClockSnapshot saved = savedClock(domain);
+        if (saved == null) return;
         World world = domain.representative().world;
         try {
-            if (recovery.owns(world.getFullTime(domain.clock), world.getClockRate(domain.clock))) {
-                world.setClockRate(domain.clock, recovery.original());
-                // Keep the journal until a subsequent startup observes the original rate on disk.
-                plugin.getLogger().info("Recovered the interrupted clock rate for " + world.getName());
-            } else {
-                state.journal(domain.key, null);
+            Set<Float> originals = recovery.originals(saved);
+            if (saved.equals(liveClock(domain))) {
+                if (originals.size() == 1) {
+                    world.setClockRate(domain.clock, originals.iterator().next());
+                    plugin.getLogger().info("Recovered the interrupted clock rate for " + world.getName());
+                } else if (originals.size() > 1) {
+                    plugin.getLogger().warning("Conflicting original clock rates for " + domain.key + "; leaving the rate unchanged");
+                }
             }
+            // The recovered rate is only in memory until Paper writes it.
+            state.journal(domain.key, recovery.retaining(saved, null));
         } catch (IOException | RuntimeException error) {
             plugin.getLogger().log(Level.SEVERE, "Clock recovery failed for " + domain.key, error);
+        }
+    }
+
+    private StateStore.ClockSnapshot liveClock(Domain domain) {
+        World world = domain.representative().world;
+        return new StateStore.ClockSnapshot(world.getFullTime(domain.clock), world.getClockRate(domain.clock));
+    }
+
+    private StateStore.ClockSnapshot savedClock(Domain domain) {
+        if (domain.clockSaveUnavailable) return null;
+        try {
+            return clockSave(domain).read(domain.clock.getKey().asString());
+        } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError error) {
+            warnClockSave(domain, error);
+            return null;
+        }
+    }
+
+    private Instant clockLastSaved(Domain domain) {
+        if (domain.clockSaveUnavailable) return null;
+        try {
+            return clockSave(domain).lastSaved();
+        } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError error) {
+            warnClockSave(domain, error);
+            return null;
+        }
+    }
+
+    private PaperClockSave clockSave(Domain domain) throws ReflectiveOperationException {
+        if (domain.clockSave == null) domain.clockSave = new PaperClockSave(domain.representative().world, shared);
+        return domain.clockSave;
+    }
+
+    private void warnClockSave(Domain domain, Throwable error) {
+        if (domain.clockSave == null) domain.clockSaveUnavailable = true;
+        if (!domain.clockSaveWarning) {
+            domain.clockSaveWarning = true;
+            plugin.getLogger().log(Level.WARNING, "Could not verify the saved clock for " + domain.key
+                + ". Retaining recovery evidence.", error);
         }
     }
 
@@ -266,7 +358,7 @@ final class SleepEngine implements Listener {
             persist |= rules.persist();
         }
         domain.protection = limit == Integer.MAX_VALUE
-            ? new Settings.Protection(false, base.limit(), base.cooldownNights(), base.soloExempt(), base.persist())
+            ? new Settings.Protection(false, base.limit(), base.cooldownNights(), base.soloExempt(), false)
             : new Settings.Protection(true, limit, cooldownNights, solo, persist);
     }
 
@@ -339,7 +431,10 @@ final class SleepEngine implements Listener {
                 return player == null || player.getWorld() != world.world || player.isDead() || !player.isSleeping();
             });
             beds |= !world.beds.isEmpty();
-            if (world.beds.isEmpty()) world.lastSleepers = -1;
+            if (world.beds.isEmpty()) {
+                world.lastSleepers = -1;
+                world.weatherAttempted = false;
+            }
         }
         domain.hadBeds = beds;
         if (!beds) domain.suppressed = false;
@@ -372,7 +467,7 @@ final class SleepEngine implements Listener {
             boolean weather = !isNight && world.world.isThundering() && !world.daytimeVanilla();
             if (!isNight && !weather) continue;
             Conditions conditions = conditions(world, local, present);
-            reportParticipation(world, conditions);
+            if (!weather || !world.weatherAttempted) reportParticipation(world, conditions);
             if (!conditions.met() || !canStart(world, weather)) continue;
             Session next = new Session(world, time, weather, conditions);
             domain.session = next;
@@ -396,7 +491,7 @@ final class SleepEngine implements Listener {
 
     private boolean canStart(RestWorld local, boolean weather) {
         if (weather) {
-            return Boolean.TRUE.equals(local.world.getGameRuleValue(GameRules.ADVANCE_WEATHER))
+            return !local.weatherAttempted && weatherAdvances(local.world)
                 && (local.rules.weather().rain() && local.world.hasStorm()
                     || local.rules.weather().thunder() && local.world.isThundering());
         }
@@ -407,6 +502,10 @@ final class SleepEngine implements Listener {
         }
         return (!warp.respectPaused() || !local.world.isClockPaused(local.domain.clock))
             && (!warp.respectDaylight() || daylight(local));
+    }
+
+    private boolean weatherAdvances(World world) {
+        return Boolean.TRUE.equals(world.getGameRuleValue(GameRules.ADVANCE_WEATHER));
     }
 
     private void tickSafely(Session session) {
@@ -423,14 +522,15 @@ final class SleepEngine implements Listener {
         RestWorld local = s.source;
         World world = local.world;
         Domain domain = local.domain;
+        verifyTimeChange(domain);
         int tick = Bukkit.getCurrentTick();
         long time = world.getFullTime(domain.clock);
         if (s.externalTime || !s.weather && Float.compare(world.getClockRate(domain.clock), s.writtenRate) != 0) {
             finish(s, "clock changed externally");
             return;
         }
-        if (!canStart(local, s.weather)) {
-            finish(s, "clock or weather unavailable");
+        if (s.weather ? !weatherAdvances(world) : !canStart(local, false)) {
+            finish(s, s.weather ? "weather progression disabled" : "clock or weather unavailable");
             return;
         }
         if (s.plan != null) {
@@ -486,19 +586,21 @@ final class SleepEngine implements Listener {
         refresh(domain);
         if (domain.session != s || !s.conditions.rested()
             && (s.qualifiedSleepers.isEmpty() || local.rules.sleep().cancel())) return;
+        updateNight(domain, domain.night.interruptNatural());
         state.flush();
         if (local.rules.warp().mode() == Settings.Mode.INSTANT) {
             boolean success = advanceOnce(s);
             finish(s, success ? null : "clock adjustment was declined");
             return;
         }
-        updateNight(domain, domain.night.interruptNatural());
         s.previousTime = time;
         s.warpBegan = tick;
         s.shortestDuration = duration(s);
         s.plan = WarpPlan.fit(s.target - time, s.shortestDuration, s.originalRate, s.originalRate,
             local.rules.warp().maximumRate(), local.rules.warp().easing());
         applyRate(s, time);
+        s.lastNotice = tick;
+        show(s, "warp", s.plan.ticks(), 0, true, null);
     }
 
     private int duration(Session session) {
@@ -567,24 +669,17 @@ final class SleepEngine implements Listener {
         if (Float.compare(proposed, s.writtenRate) == 0) return;
         Domain domain = s.source.domain;
         StateStore.Recovery recovery = state.recovery(domain.key);
-        long through = s.target + 2;
-        if (!s.armed) {
-            if (recovery == null || recovery.original() != s.originalRate || recovery.through() < s.startTime) {
-                recovery = new StateStore.Recovery(s.originalRate, s.startTime, through, Set.of());
-            } else {
-                recovery = new StateStore.Recovery(s.originalRate, Math.min(s.startTime, recovery.from()),
-                    Math.max(recovery.through(), through), recovery.rates());
-            }
-        }
-        state.journal(domain.key, recovery.writing(proposed));
-        s.armed = true;
+        StateStore.RateWrite write = proposed == s.originalRate ? null
+            : new StateStore.RateWrite(s.originalRate, time, s.target + 2, proposed);
+        // A later warp cannot replace evidence for a snapshot Paper may still load.
+        state.journal(domain.key, write == null ? recovery : recovery.writing(write));
         try {
             s.source.world.setClockRate(domain.clock, proposed);
         } finally {
             // Paper mutates the clock before it syncs players. Retain ownership even if sync throws.
             if (s.source.world.getClockRate(domain.clock) == proposed) {
                 s.writtenRate = proposed;
-                s.hasWritten = true;
+                s.rateWrite = write;
             }
         }
     }
@@ -603,18 +698,16 @@ final class SleepEngine implements Listener {
     }
 
     private boolean restore(Session s) {
-        if (!s.hasWritten) return true;
+        if (s.rateWrite == null) return true;
         World world = s.source.world;
         Domain domain = s.source.domain;
         try {
             if (Float.compare(world.getClockRate(domain.clock), s.writtenRate) == 0) {
                 world.setClockRate(domain.clock, s.originalRate);
-            } else {
-                // A rate we did not write is owned by its writer, including during shutdown.
-                state.journal(domain.key, null);
             }
+            // Relinquishing the live rate says nothing about the rate in Paper's last save.
             return true;
-        } catch (IOException | RuntimeException error) {
+        } catch (RuntimeException error) {
             plugin.getLogger().log(Level.SEVERE, "Could not clean up SleepSync clock ownership in " + world.getName(), error);
             return false;
         }
@@ -628,7 +721,11 @@ final class SleepEngine implements Listener {
         boolean restored = restore(s);
         s.delivery.close();
         if (!restored) reason = "clock cleanup failed";
-        if (reason == null && s.weather && !clearWeather(s)) reason = "weather clearing was declined";
+        if (reason == null && s.weather) {
+            // Paper can reset weather timers even when another plugin vetoes the change.
+            s.source.weatherAttempted = true;
+            reason = clearWeather(s).declinedReason();
+        }
         if (settings.debug()) {
             plugin.getLogger().info(s.source.world.getName() + " sleep " + (reason == null ? "completed" : reason)
                 + " at clock " + s.source.world.getFullTime(domain.clock) + (s.target == 0 ? "" : ", target " + s.target));
@@ -650,7 +747,12 @@ final class SleepEngine implements Listener {
             clearWeather(s);
         }
         grantBenefits(s);
-        show(s, s.weather ? "weather" : "complete", 0, 1, false, null);
+        Settings.Weather weather = s.source.rules.weather();
+        String message = !s.weather ? "complete" : weather.rain() && weather.thunder() ? "weather"
+            : weather.rain() ? "weather-rain" : "weather-thunder";
+        if (!s.weather || !settings.messages().get("weather").isBlank()) {
+            show(s, message, 0, 1, false, null);
+        }
     }
 
     private void grantBenefits(Session s) {
@@ -667,21 +769,29 @@ final class SleepEngine implements Listener {
         }
     }
 
-    private boolean clearWeather(Session s) {
-        World world = s.source.world;
-        Settings.Weather rules = s.source.rules.weather();
-        if (!Boolean.TRUE.equals(world.getGameRuleValue(GameRules.ADVANCE_WEATHER))) return false;
-        boolean rain = world.hasStorm();
-        boolean thunder = world.isThundering();
-        if (!s.thunderChanged && thunder && rules.thunder()) world.setThundering(false);
-        if (!s.rainChanged && rain && rules.rain()) world.setStorm(false);
-        return rain && !world.hasStorm() || thunder && !world.isThundering();
+    private WeatherOutcome clearWeather(Session s) {
+        RestWorld local = s.source;
+        World world = local.world;
+        Settings.Weather rules = local.rules.weather();
+        local.clearingWeather = s;
+        try {
+            if (rules.thunder() && !s.thunderChanged && world.isThundering() && weatherAdvances(world)) {
+                world.setThundering(false);
+            }
+            if (rules.rain() && !s.rainChanged && world.hasStorm() && weatherAdvances(world)) {
+                world.setStorm(false);
+            }
+            return new WeatherOutcome(rules.rain() && world.hasStorm(), rules.thunder() && world.isThundering());
+        } finally {
+            local.clearingWeather = null;
+        }
     }
 
     private void track() {
         for (Domain domain : domains.values()) {
-            if (!domain.managed()) continue;
             try {
+                retireRecovery(domain);
+                if (!domain.managed()) continue;
                 trackNight(domain);
                 if (domain.hadBeds || domain.session != null) refresh(domain);
             } catch (RuntimeException error) {
@@ -696,7 +806,22 @@ final class SleepEngine implements Listener {
         }
     }
 
+    private void retireRecovery(Domain domain) {
+        StateStore.Recovery recovery = state.recovery(domain.key);
+        if (recovery.writes().isEmpty()) return;
+        StateStore.ClockSnapshot saved = savedClock(domain);
+        if (saved == null) return;
+        StateStore.RateWrite live = domain.session == null ? null : domain.session.rateWrite;
+        if (live != null && live.rate() != liveClock(domain).rate()) live = null;
+        try {
+            state.journal(domain.key, recovery.retaining(saved, live));
+        } catch (IOException error) {
+            warnSave(error);
+        }
+    }
+
     private void trackNight(Domain domain) {
+        verifyTimeChange(domain);
         RestWorld reference = domain.representative();
         long time = reference.world.getFullTime(domain.clock);
         float rate = reference.world.getClockRate(domain.clock);
@@ -704,6 +829,9 @@ final class SleepEngine implements Listener {
         boolean advancing = advancing(reference);
         long night = WarpPlan.day(time);
         Settings.Protection rules = domain.protection;
+        if (domain.sampled && time < domain.lastTime) {
+            appliedTimeChange(domain, domain.lastTime, time, null);
+        }
         if (rules.enabled() && domain.night.tracked() && (domain.session == null || domain.session.plan == null)) {
             if (domain.sampled) {
                 int elapsed = tick - domain.lastTick;
@@ -719,7 +847,7 @@ final class SleepEngine implements Listener {
                     && WarpPlan.night(time)) {
                     updateNight(domain, domain.night.observeNight(night));
                 }
-            } else if (domain.night.natural() != night || !WarpPlan.night(time)) {
+            } else {
                 updateNight(domain, domain.night.interruptNatural());
             }
         }
@@ -738,8 +866,9 @@ final class SleepEngine implements Listener {
 
     private void updateNight(Domain domain, NightState updated) {
         domain.night = updated;
+        if (!domain.protection.persist()) return;
         try {
-            state.night(domain.key, domain.protection.persist() ? updated : NightState.EMPTY);
+            state.night(domain.key, updated);
         } catch (IOException error) {
             warnSave(error);
         }
@@ -786,17 +915,14 @@ final class SleepEngine implements Listener {
         if (sleepers == local.lastSleepers && c.required() == local.lastRequired) return;
         local.lastSleepers = sleepers;
         local.lastRequired = c.required();
-        notice(local, "participation", c, null);
-    }
-
-    private void notice(RestWorld local, String key, Conditions c, String player) {
-        new Messages.Delivery().show(settings, local.world, key, values(local, c, 0, 0, player), false, 0);
+        Messages.announce(settings, local.world, "participation", values(local, c, 0, 0, null));
     }
 
     private void show(Session s, String key, int remaining, double fraction, boolean progress, String reason) {
         Map<String, Object> values = values(s.source, s.conditions, remaining, fraction, null);
         values.put("reason", reason == null ? "" : reason);
-        s.delivery.show(settings, s.source.world, key, values, progress, fraction);
+        if (progress) s.delivery.show(settings, s.source.world, key, values, fraction);
+        else Messages.announce(settings, s.source.world, key, values);
     }
 
     private Map<String, Object> values(RestWorld local, Conditions c, int remaining, double fraction, String player) {
@@ -873,16 +999,18 @@ final class SleepEngine implements Listener {
         return true;
     }
 
-    boolean protectionAction(World world, String action, UUID player) {
+    boolean protectionAction(World world, String action, UUID player) throws IOException {
         RestWorld local = worlds.get(world.getUID());
         if (local == null || !local.enabled()) return false;
         Domain domain = local.domain;
         Settings.Protection rules = domain.protection;
         if (action.equals("activate") && !rules.enabled()) return false;
+        verifyTimeChange(domain);
         NightState previous = domain.night;
         NightState after = action.equals("activate") ? previous.activate(player, rules) : previous.reset(player);
+        if (rules.persist()) state.saveNight(domain.key, after);
+        domain.night = after;
         if (domain.session != null) finish(domain.session, "Night Protection changed");
-        updateNight(domain, after);
         announceProtection(domain, previous);
         queue(domain);
         return true;
@@ -919,9 +1047,38 @@ final class SleepEngine implements Listener {
         Domain domain = eventDomain(event);
         if (domain == null || settingTime != null && domain == settingTime.source.domain
             && event.getSkipReason() == ClockTimeSkipEvent.SkipReason.CUSTOM) return;
-        if (event.getSkipAmount() == 0) return;
+        // Paper applies the change after the event. Read the result of any preceding event first.
+        verifyTimeChange(domain);
+        long before = domain.representative().world.getFullTime(domain.clock);
+        Instant saveBefore = null;
+        long resolved = Math.max(domain.night.resolved(), domain.dormantNight.resolved());
+        if (event.getSkipAmount() < 0 && WarpPlan.day(Math.max(0, before + event.getSkipAmount())) < resolved) {
+            saveBefore = clockLastSaved(domain);
+        }
+        domain.timeChange = new TimeChange(event, before, saveBefore);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (domains.get(domain.key) == domain && domain.timeChange != null && domain.timeChange.event() == event) {
+                verifyTimeChange(domain);
+            }
+        });
+    }
+
+    private void verifyTimeChange(Domain domain) {
+        TimeChange change = domain.timeChange;
+        if (change == null) return;
+        domain.timeChange = null;
+        long amount = change.event().getSkipAmount();
+        if (change.event().isCancelled() || amount == 0) return;
+        long after = domain.representative().world.getFullTime(domain.clock);
+        if (after < change.before() || amount > 0 && after - change.before() >= amount) {
+            appliedTimeChange(domain, change.before(), after, change.saveBefore());
+        }
+    }
+
+    private void appliedTimeChange(Domain domain, long before, long after, Instant saveBefore) {
         if (domain.session != null) domain.session.externalTime = true;
-        updateNight(domain, domain.night.interruptNatural());
+        domain.dormantNight = domain.dormantNight.timeChanged(before, after, saveBefore);
+        updateNight(domain, domain.night.timeChanged(before, after, saveBefore));
         domain.sampled = false;
     }
 
@@ -944,17 +1101,36 @@ final class SleepEngine implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void rainChanged(WeatherChangeEvent event) {
         RestWorld local = worlds.get(event.getWorld().getUID());
-        if (local != null && local.domain.session != null && local.domain.session.source == local) {
-            local.domain.session.rainChanged = true;
-        }
+        if (local == null || event.toWeatherState() == local.world.hasStorm()) return;
+        Session session = weatherSession(local);
+        if (session != null) session.rainChanged = true;
+        if (event.toWeatherState()) weatherStarted(local, event);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void thunderChanged(ThunderChangeEvent event) {
         RestWorld local = worlds.get(event.getWorld().getUID());
-        if (local != null && local.domain.session != null && local.domain.session.source == local) {
-            local.domain.session.thunderChanged = true;
-        }
+        if (local == null || event.toThunderState() == local.world.isThundering()) return;
+        Session session = weatherSession(local);
+        if (session != null) session.thunderChanged = true;
+        if (event.toThunderState()) weatherStarted(local, event);
+    }
+
+    private Session weatherSession(RestWorld local) {
+        if (local.clearingWeather != null) return local.clearingWeather;
+        Session active = local.domain.session;
+        return active != null && active.source == local ? active : null;
+    }
+
+    private void weatherStarted(RestWorld local, Cancellable event) {
+        if (!local.weatherAttempted) return;
+        // Wait for the event's final cancellation state before allowing another attempt.
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (!event.isCancelled() && worlds.get(local.world.getUID()) == local) {
+                local.weatherAttempted = false;
+                changed(local.world);
+            }
+        });
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -971,9 +1147,10 @@ final class SleepEngine implements Listener {
         if (local == null || !local.enabled()) return;
         int entered = Bukkit.getCurrentTick();
         Bukkit.getScheduler().runTask(plugin, () -> {
-            if (worlds.get(local.world.getUID()) != local || player.getWorld() != local.world
+            if (worlds.get(local.world.getUID()) != local || !local.enabled() || player.getWorld() != local.world
                 || !player.isOnline() || !player.isSleeping()) return;
             local.beds.put(player.getUniqueId(), entered);
+            local.weatherAttempted = false;
             local.domain.suppressed = false;
             local.lastPlayer = player.getName();
             if (WarpPlan.night(local.world.getFullTime()) && local.domain.night.streak(player.getUniqueId())
@@ -1047,7 +1224,8 @@ final class SleepEngine implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void load(WorldLoadEvent event) {
-        addWorld(event.getWorld());
+        Domain domain = registerWorld(event.getWorld());
+        if (domain != null) reconcileDomain(domain);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -1055,14 +1233,12 @@ final class SleepEngine implements Listener {
         RestWorld local = worlds.get(event.getWorld().getUID());
         if (local == null) return;
         Domain domain = local.domain;
+        verifyTimeChange(domain);
         if (domain.session != null) finish(domain.session, "clock membership changed");
         worlds.remove(local.world.getUID());
         domain.worlds.remove(local.world.getUID());
         if (domain.worlds.isEmpty()) domains.remove(domain.key);
-        else {
-            updateDomainRules(domain);
-            queue(domain);
-        }
+        else reconcileDomain(domain);
     }
 }
 

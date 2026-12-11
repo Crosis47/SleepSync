@@ -8,7 +8,7 @@ SleepSync manages multiplayer sleep on Paper. A world can require a fixed number
 
 1. Run Paper 26.3 build 271 or later with Java 25 or later.
 2. Copy the SleepSync JAR to `plugins/` and restart the server.
-3. Edit `plugins/SleepSync/config.yml`. Use `/sleepsync reload` to apply a validated configuration. Successful reloads cancel running sessions before applying the new settings. An invalid file leaves the running configuration in place.
+3. Edit `plugins/SleepSync/config.yml`. Use `/sleepsync reload` to apply a validated configuration. Successful reloads cancel running sessions before applying the new settings. Players already in bed in a newly enabled world start counting toward the participation time at reload. Players in worlds that stay enabled keep their time already spent in bed. An invalid file leaves the running configuration in place.
 
 SleepSync works with ordinary Java bed interactions and Bedrock clients connected through Geyser. It has no required plugins. Multiverse worlds can be targeted by their loaded names or namespaced keys. LuckPerms can grant or revoke SleepSync's Bukkit permissions normally.
 
@@ -37,7 +37,9 @@ SleepSync manages normal worlds using the default Overworld clock and its 24,000
 
 AFK exclusions use Paper's native idle duration. Sleeping players remain active for this check. Eligibility changes from ordinary player events are applied on the next server tick. Idle and permission changes, for which there is no general Bukkit event, are checked once a second while players are in bed. Empty worlds and awake players need no high-frequency task.
 
-Shared clock rates and the settings used to recover them are persisted separately by Paper and SleepSync. On startup SleepSync restores a previous rate only when the saved value and absolute clock time match the journal for that clock. If another tool wrote the exact same numeric rate in that interval, Paper provides no ownership information to distinguish the writes. SleepSync leaves an externally changed rate in place when it detects a different value during a live session.
+SleepSync leaves an external rate change in place during a warp and keeps the evidence needed to recover any warp rate Paper might still load after a crash. It checks Paper 26.3's clock file after queued saves finish. Once that file is readable, SleepSync keeps only evidence that matches the saved clock and any rate it still controls in a running warp. These checks use Paper's normal saves.
+
+Recovery on load requires the live clock to match Paper's saved rate and absolute time, and the journal for that clock to identify a single previous rate. Paper stores no writer identity. An external write with the same rate and matching absolute time can look identical to a SleepSync write, including after a time rewind. If matching records disagree about the previous rate, SleepSync leaves the clock alone. If Paper's clock storage cannot be verified, such as when the file is missing or unreadable or Paper's storage internals differ, SleepSync retains the evidence and skips recovery until it can verify a saved clock on load.
 
 ## Shared rest and Night Protection
 
@@ -48,8 +50,9 @@ Shared clock rates and the settings used to recover them are persisted separatel
 - `cooldown-nights` sets how many completed nights since a player's last single-sleeper skip reset their streak, even if it was only partly used. A full natural night or a successful skip with another qualifying sleeper counts. Nights also count while that player is offline, provided the world clock advances. A time command, interrupted warp, or daytime storm clearing does not count.
 - `exempt-solo-players` gives a lone eligible player free skips while they have skips available. A player already waiting must finish their remaining nights even if they are the only player online.
 - `state.properties` stores personal skip streaks, UUID-based insomnia preferences and unfinished clock recovery. Back it up with the plugin folder.
+- A shared clock saves Night Protection if any loaded, enabled member with Night Protection enabled has `persist-state: true`. When no member saves, changes stay in memory and the last saved streaks stay on disk. If a clock starts in memory-only mode, its first persistent member adopts the saved streaks if present. As long as a member stays loaded after adoption, the live streaks carry through membership and configuration changes and are saved again when persistence resumes.
 
-When upgrading from 0.1.x, SleepSync starts with fresh personal streaks because the old world-wide streak did not identify individual sleepers. Existing insomnia preferences and clock recovery records migrate automatically. Existing configs can still use `protected-nights`. If both names appear at the same level, `cooldown-nights` takes precedence. The old `policy`, `required-percentage`, `required-players` and `reset-counter-on` keys under `night-protection` are obsolete.
+When upgrading from 0.1.x, SleepSync starts with fresh personal streaks because the old world-wide streak did not identify individual sleepers. Existing insomnia preferences and clock recovery records migrate automatically from state formats 1 and 2. Existing configs can still use `protected-nights`. If both names appear at the same level, `cooldown-nights` takes precedence. The old `policy`, `required-percentage`, `required-players` and `reset-counter-on` keys under `night-protection` are obsolete.
 
 MiniMessage templates are under `messages`. Chat and titles carry announcements, and action bars and boss bars carry progress. Template fields include `<world>`, `<player>`, `<sleepers>`, `<required>`, `<eligible>`, `<remaining>`, `<progress>`, `<rate>`, `<consecutive>`, `<limit>` and `<cooldown_nights>`. Existing templates can still use `<protected_nights>`. Insomnia templates support `<preference>` and `<effective>`. An empty template silences that message.
 
